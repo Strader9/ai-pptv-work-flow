@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>邀请用户 · 知识视频工作台</title>
+<link rel="stylesheet" href="/css/style.css">
+<script src="/js/admin-api.js" defer></script>
+<script src="/js/admin-invite.js" defer></script>
+</head>
+<body>
+<header class="bar"><div class="brand"><span class="logo" aria-hidden="true">▶</span> 知识视频工作台 <small>管理端</small></div>
+<div class="header-tools"><a href="/admin">返回用户数据管理</a><details class="account-menu">
+<summary>{{ACCOUNT_NAME}}</summary>
+<div class="account-popover"><p class="hint">{{ACCOUNT_EMAIL}}</p><a href="/login">查看当前账号</a></div></details>
+{{LOGOUT_FORM}}</div></header>
+<main>
+<div class="intro"><h1>邀请用户</h1><p class="muted">生成一次性邀请链接，对方用这个邮箱自助设置姓名和密码。链接 72 小时内有效，只能使用一次。</p></div>
+<div class="admin-auth-alert" id="admin-auth-alert" role="status" hidden>
+<p id="admin-auth-message"></p><a href="/login" target="_top">前往登录</a>
+</div>
+<section class="panel narrow">
+<form id="invite-form">
+<label>成员邮箱<input name="email" type="email" required maxlength="254" placeholder="name@example.com"></label>
+<p class="hint">邀请链接只在生成时显示一次，请及时复制发给成员。</p>
+<p class="notice" id="invite-status" role="status"></p>
+<div class="actions"><a class="link-button" href="/admin">返回用户数据管理</a><button type="submit" class="primary">生成邀请链接</button></div>
+</form>
+<div id="invite-result" class="ruled" hidden>
+<h2>邀请链接</h2>
+<label>把这条链接发给成员<input id="invite-link" readonly></label>
+<div class="actions"><button id="copy-invite" type="button">复制链接</button></div>
+</div>
+</section>
+</main>
+</body>
+</html>

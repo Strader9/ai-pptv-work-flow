@@ -1,0 +1,13 @@
+/dist/
+.media/
+node_modules/
+.wrangler/
+.env
+.env.*
+*.lnk
+.DS_Store
+
+/.venv/
+__pycache__/
+
+/.preview-data/

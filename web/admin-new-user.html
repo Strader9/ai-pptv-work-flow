@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>新增账号 · 知识视频工作台</title>
+<link rel="stylesheet" href="/css/style.css">
+<script src="/js/admin-api.js" defer></script>
+<script src="/js/admin-new-user.js" defer></script>
+</head>
+<body>
+<header class="bar"><div class="brand"><span class="logo" aria-hidden="true">▶</span> 知识视频工作台 <small>管理端</small></div>
+<div class="header-tools"><a href="/admin">返回用户数据管理</a><details class="account-menu">
+<summary>{{ACCOUNT_NAME}}</summary>
+<div class="account-popover"><p class="hint">{{ACCOUNT_EMAIL}}</p><a href="/login">查看当前账号</a></div></details>
+{{LOGOUT_FORM}}</div></header>
+<main>
+<div class="intro"><h1>新增账号</h1><p class="muted">直接创建站点账号，不需要对方走邀请链接。创建后把邮箱和初始密码交给成员，即可登录工作台。</p></div>
+<div class="admin-auth-alert" id="admin-auth-alert" role="status" hidden>
+<p id="admin-auth-message"></p><a href="/login" target="_top">前往登录</a>
+</div>
+<section class="panel narrow">
+<form id="create-form">
+<label>成员姓名<input name="name" required maxlength="100" placeholder="例如 张小雨"></label>
+<label>登录邮箱<input name="email" type="email" required maxlength="254" placeholder="name@example.com"></label>
+<label>初始密码<input name="password" type="password" required minlength="12" maxlength="256" placeholder="至少 12 个字符"></label>
+<p class="hint">密码至少 12 个字符。账号创建后立即可用，成员可以自行在登录页修改不了密码，需要重设时由你删除后重建。</p>
+<p class="notice" id="create-status" role="status"></p>
+<div class="actions"><a class="link-button" href="/admin">返回用户数据管理</a><button type="submit" class="primary">创建账号</button></div>
+</form>
+</section>
+<section class="panel ruled" id="created" hidden>
+<h2>账号已创建</h2>
+<p id="created-text" class="hint"></p>
+<div class="actions"><a class="link-button primary" href="/admin">返回用户数据管理</a></div>
+</section>
+</main>
+</body>
+</html>
