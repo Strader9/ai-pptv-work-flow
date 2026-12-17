@@ -8,6 +8,8 @@ for (const [path,type,file] of [
   ["/","text/html","index.html"],
   ["/css/style.css","text/css","css/style.css"],
   ["/js/app.js","text/javascript","js/app.js"],
+  ["/js/layout.js","text/javascript","js/layout.js"],
+  ["/js/production.js","text/javascript","js/production.js"],
   ["/admin","text/html","admin.html"],
   ["/admin/templates","text/html","admin-templates.html"],
   ["/admin/users/new","text/html","admin-new-user.html"],
@@ -40,8 +42,10 @@ const auth = await readFile(new URL("../worker/auth.mjs",import.meta.url),"utf8"
 const model = await readFile(new URL("../worker/model.mjs",import.meta.url),"utf8");
 const draft = await readFile(new URL("../worker/draft.mjs",import.meta.url),"utf8");
 const lesson = await readFile(new URL("../worker/lesson.mjs",import.meta.url),"utf8");
+const queue = await readFile(new URL("../worker/queue.mjs",import.meta.url),"utf8");
+const production = await readFile(new URL("../worker/production.mjs",import.meta.url),"utf8");
 await Promise.all([
-  writeFile(new URL("server/index.js",output),"const assets = " + JSON.stringify(assets) + ";\n" + [auth,model,draft,lesson,worker].join("\n")),
+  writeFile(new URL("server/index.js",output),"const assets = " + JSON.stringify(assets) + ";\n" + [auth,model,draft,lesson,production,queue,worker].join("\n")),
   cp(new URL("../.openai/hosting.json",import.meta.url),new URL(".openai/hosting.json",output)),
   cp(new URL("../drizzle/",import.meta.url),new URL(".openai/drizzle/",output),{recursive:true})
 ]);

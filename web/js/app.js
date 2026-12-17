@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const stepNames = ["选择模板", "提交稿件", "确认全稿", "逐页审图", "合成导出"];
+const steps = [[0,"选择模板"],[1,"提交稿件"],[3,"编辑与审核"],[4,"合成导出"]];
 const example = [
   ["读懂题目", "鸡和兔一共 35 只，共有 94 只脚。", "这道题给了我们两个条件：鸡和兔合起来有三十五只，脚一共有九十四只。我们要分别算出鸡和兔的数量。"],
   ["假设全是鸡", "35 × 2 = 70", "一只鸡有两只脚。假设笼子里全是鸡，三十五只鸡就有七十只脚。"],
@@ -18,6 +18,7 @@ const plantingExample = [
   ["记住这个规律","两端都种时，树的棵数比间隔数多 1。","回到开头的问题。十二个间隔，为什么有十三棵树？因为两端都种，除了每个间隔右端的树，还得加上起点的那一棵。"]
 ];
 const scenes = [
+  paperTemplate(),
   {id:"garden", name:"户外步道",description:"草坡、步道和树木，适合植树、距离与自然观察",bg:"#e6f6ff",ink:"#16394a",accent:"#ad481e"},
   {id:"grid",name:"方格演算",description:"方格纸与分步算式，适合应用题与计算推导",bg:"#fffdf4",ink:"#173756",accent:"#ae3e22"}
 ];
@@ -75,10 +76,17 @@ function show(step, focus = false) {
     audioUrl = null;
   }
   if (step>0 && !findTemplate(state.templateId)) step = 0;
+  if (step===2 || step===3 && !state.slides?.length) {
+    if (state.draft.length) {
+      state.slides ||= state.draft.map(item=>productionSlide(item,templateProduction()));
+      state.page = Math.min(state.page,state.slides.length-1);
+      step = 3;
+    } else step = 1;
+  }
   state.step = step;
   state.reached = Math.max(state.reached, step);
-  $("steps").innerHTML = stepNames.map((name, index) => `<button data-step="${index}" ${index === step ? 'aria-current="step"' : ""} ${index > state.reached || state.busy ? "disabled" : ""} class="${index < step ? "done" : ""}">${index + 1}. ${name}</button>`).join("");
-  [templateScreen, sourceScreen, draftScreen, slideScreen, exportScreen][step]();
+  $("steps").innerHTML = steps.map(([index,name],position) => `<button data-step="${index}" ${index === step ? 'aria-current="step"' : ""} ${index > state.reached || state.busy ? "disabled" : ""} class="${index < step ? "done" : ""}"><b>${index < step ? "✓" : position+1}</b>${name}</button>`).join("");
+  [templateScreen, sourceScreen, null, slideScreen, exportScreen][step]();
   document.querySelectorAll("[data-step]").forEach(button => {
     button.onclick = () => {
       if (!state.busy && Number(button.dataset.step) !== state.step) show(Number(button.dataset.step), true);
@@ -131,13 +139,13 @@ function usageHint(target,characters) {
 
 function sourceScreen() {
   const draftModels = models.filter(model => modelKind(model) === "draft");
-  container.innerHTML = intro("把完整稿件变成讲解视频", "粘贴长稿、讲义或已有大纲。全稿生成完成后，统一确认内容。", "稿件制作") + `
+  container.innerHTML = intro("提交稿件", "输入主题或大纲让 AI 写稿。已有旁白稿可以按空行分段，原样导入。", "稿件制作") + `
   <div class="columns"><div class="panel">
   <div class="split"><h2><label for="source">原始稿件</label></h2><label class="file-label">导入 TXT / Markdown<input id="file" type="file" accept=".txt,.md,text/plain,text/markdown"></label></div>
   <textarea id="source" class="source" placeholder="在这里粘贴或输入稿件…">${esc(state.source)}</textarea>
-  <div class="split ruled"><label>出稿模型<select id="draft-model"><option value="">默认出稿模型</option>${draftModels.map(model => `<option value="${esc(model.id)}">${esc(model.name)}</option>`).join("")}</select></label></div>
-  <div class="split ruled"><span id="count" class="hint"></span><button class="primary" id="next">生成全稿</button></div><p class="hint" id="draft-usage"></p><p id="message" class="notice" role="status"></p>
-  </div><aside class="panel"><h2>试用示例稿</h2><div class="example"><strong>植树问题</strong><p>体验线段、树木、间隔和算式逐步出现的板书动画。</p></div><div class="split"><button id="example-tree">载入植树示例</button><button id="example">鸡兔同笼</button></div></aside></div>`;
+  <div class="split ruled"><label>AI 模型<select id="draft-model"><option value="">默认 AI 模型</option>${draftModels.map(model => `<option value="${esc(model.id)}">${esc(model.name)}</option>`).join("")}</select></label></div>
+  <div class="split ruled"><span id="count" class="hint"></span><div class="split"><button id="use-source">原稿分段</button><button id="draft-only">先看草稿</button><button class="primary" id="next">生成视频</button></div></div><p class="hint" id="draft-usage"></p><p id="message" class="notice" role="status"></p>
+  </div><aside><section class="panel" id="submission-entry"><h2>批量导入</h2><p class="hint">拖入 Excel、图片和旁白 TXT。视频名称相同的行会合并为一条。</p><button id="open-submission">选择 Excel 和素材</button></section><section class="panel ruled"><h2>试用示例稿</h2><div class="split"><button id="example-tree">载入植树示例</button><button id="example">鸡兔同笼</button></div></section></aside></div>`;
   const input = $("source");
   $("draft-model").value = draftModels.some(model => model.id === state.draftModel) ? state.draftModel : "";
   $("draft-model").onchange = event => { state.draftModel = event.target.value || null; };
@@ -147,8 +155,23 @@ function sourceScreen() {
       invalidate(1);
     }
     $("count").textContent = `${state.source.length.toLocaleString()} 字符`;
-    $("next").disabled = state.busy || !input.value.trim();
+    $("draft-only").disabled = $("next").disabled = $("use-source").disabled = state.busy || !input.value.trim();
   }
+  function openDraft(draft) {
+    invalidate(1);
+    Object.assign(state,{draft,slides:null,page:0,busy:false});
+    show(3,true);
+  }
+  $("use-source").onclick = () => {
+    const paragraphs = splitNarration(input.value);
+    openDraft(paragraphs.map((script,index) => {
+      const firstLine = script.trim().split(/\r?\n/,1)[0];
+      const lead = firstLine.match(/^[^。！？!?]+[。！？!?]?/)?.[0] || firstLine;
+      const characters = Array.from(lead);
+      const visual = characters.length > 64 ? characters.slice(0,64).join("") + "…" : lead;
+      return {title:`第 ${index+1} 段`,visual,script:script.trim()};
+    }));
+  };
   let estimateTimer;
   input.oninput = () => {
     update();
@@ -159,6 +182,8 @@ function sourceScreen() {
   usageHint("draft-usage",input.value.length);
   $("example").onclick = () => { input.value = exampleSource; update(); input.focus(); };
   $("example-tree").onclick = () => { input.value = plantingSource; update(); input.focus(); };
+  $("open-submission").onclick = () => openSubmission();
+  bindSubmissionDrop($("submission-entry"),files=>openSubmission(files),()=>!state.busy);
   $("file").onchange = async event => {
     const file = event.target.files[0];
     if (!file) return;
@@ -171,10 +196,12 @@ function sourceScreen() {
       if (input.isConnected) $("message").textContent = "读取失败，请重新选择文本文件。";
     } finally { event.target.value = ""; }
   };
-  $("next").onclick = async () => {
+  $("next").onclick = () => generateDraftVideo(true);
+  $("draft-only").onclick = () => generateDraftVideo(false);
+  async function generateDraftVideo(direct) {
     state.busy = true;
     const source = input.value.trim();
-    input.disabled = $("example").disabled = $("example-tree").disabled = $("file").disabled = true;
+    input.disabled = $("example").disabled = $("example-tree").disabled = $("file").disabled = $("open-submission").disabled = true;
     $("draft-model").disabled = true;
     $("steps").querySelectorAll("button").forEach(button => { button.disabled = true; });
     update();
@@ -194,47 +221,9 @@ function sourceScreen() {
         return;
       }
     }
-    invalidate(1);
-    Object.assign(state,{draft,slides:null,page:0,busy:false});
-    show(2,true);
-  };
-}
-function draftScreen() {
-  container.innerHTML = intro("确认完整讲解稿", "检查标题、画面要点和口播稿，确认后生成画面。", `稿件审阅 · ${state.draft.length} 段`) +
-    `<div class="panel">${state.draft.map((item,index) => `<details class="draft" open><summary>第 ${index + 1} 段 · <span>${esc(item.title)}</span></summary>
-    <label>段落标题<input data-index="${index}" data-key="title" value="${esc(item.title)}"></label>
-    <label>画面展示文字<textarea rows="2" data-index="${index}" data-key="visual">${esc(item.visual)}</textarea></label>
-    <label>画面制作说明<textarea rows="2" data-index="${index}" data-key="direction">${esc(item.direction)}</textarea></label>
-    <label>口播稿<textarea rows="3" data-index="${index}" data-key="script">${esc(item.script)}</textarea></label></details>`).join("")}
-    <div class="split ruled"><strong>当前模板 · ${esc(findTemplate(state.templateId)?.name)}</strong><button id="plan-scenes">用模型推荐模板</button></div>
-    <p class="hint" id="plan-usage"></p><p class="hint" id="plan-status" role="status">${esc(state.recommendation)}</p>
-    <p id="message" class="notice" role="status"></p><p id="generate-scenes-status" class="notice" role="status"></p><span id="plan-elapsed" class="hint" aria-hidden="true" hidden></span>
-    ${actions("确认全稿，生成画面","返回稿件",false,'<button id="skip-plan">跳过规划，先审图</button>')}</div>`;
-  container.querySelectorAll("[data-key]").forEach(field => {
-    field.oninput = () => {
-      const index = Number(field.dataset.index);
-      const key = field.dataset.key;
-      state.draft[index][key] = field.value;
-      delete state.draft[index].plan;
-      if (key === "title") field.closest("details").querySelector("summary span").textContent = field.value;
-      if (state.slides?.[index]) {
-        state.slides[index] = {...state.slides[index],[key]:field.value};
-        if (state.slides[index].plan?.manualLayout) {
-          state.slides[index].plan = {layout:state.slides[index].plan.layout,manualLayout:true,cues:[]};
-        } else {
-          delete state.slides[index].plan;
-        }
-      }
-      invalidate(2);
-      $("skip-plan").hidden = false;
-    };
-  });
-  bindDraftPlanning();
-}
-function confirmedDraft() {
-  const ready = state.draft.length && state.draft.every(item => item.title.trim() && item.visual.trim() && item.script.trim());
-  $("message").textContent = ready ? "" : "请补齐每段的标题、画面要点和口播稿。";
-  return ready;
+    openDraft(draft);
+    if (direct) $("next").click();
+  }
 }
 function templateCell(template) {
   const sample = template.kind === "video"
@@ -242,7 +231,7 @@ function templateCell(template) {
         ? `<div class="sample video-sample"><video class="sample-video" src="${esc(lessonURL(template.media))}#t=0.1" preload="metadata" muted playsinline aria-hidden="true"></video><span class="sample-play" aria-hidden="true">▶</span></div>`
         : `<div class="sample video-sample"><span class="sample-play" aria-hidden="true">▶</span><b>视频模板</b></div>`)
     : `<div class="sample scene-${esc(template.id)}"><b>${esc(template.name)}</b><i></i><i></i></div>`;
-  const doc = template.doc
+  const doc = !template.personal && template.doc
     ? `<details class="template-doc"><summary>说明文件${template.doc_name ? " · " + esc(template.doc_name) : ""}</summary><pre>${esc(template.doc)}</pre></details>`
     : "";
   const player = template.kind === "video" && template.media
@@ -253,18 +242,28 @@ function templateCell(template) {
 function bareCell() {
   return `<div class="template-cell"><button class="template" data-template="bare" aria-pressed="${state.templateId === bareTemplate.id}">
     <div class="sample sample-bare scene-bare"><b>仅按内容排版</b><i></i><i></i></div>
-    <span>不使用模板</span><p class="hint">不套用任何模板配色，只凭标题、画面要点与口播稿自动生成画面。</p></button></div>`;
+    <span>不使用模板</span><p class="hint">根据标题、画面要点和旁白自动排版。</p></button></div>`;
 }
 function templateScreen() {
   const choices = [...scenes,...templates.filter(t => t.kind !== "video")];
-  container.innerHTML = intro("选择画面模板", "先选定视频的画面风格，再提交稿件。", "画面制作") +
-    `<div class="panel"><label for="video-prompt">项目视频生成提示词<textarea id="video-prompt" rows="3" maxlength="2000" placeholder="留空使用全局提示词。">${esc(state.videoPrompt)}</textarea></label>
+  container.innerHTML = `<div class="split gallery-head"><h1 id="heading" tabindex="-1">选择画面模板</h1><div class="split"><button id="quick-import" class="primary" title="模板内容将交给所选模型分析"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 14v6h16v-6"/></svg>导入模板</button><button id="edit-personal-template"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14 M5 12h14"/></svg>模板编辑器</button><button id="prompt-toggle" aria-expanded="false" aria-controls="prompt-panel"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z"/></svg>生成要求</button></div></div>` +
+    `<div class="panel" id="prompt-panel" hidden><label for="video-prompt">项目视频生成提示词<textarea id="video-prompt" rows="3" maxlength="2000" placeholder="留空使用全局提示词。">${esc(state.videoPrompt)}</textarea></label>
     <details class="ruled"><summary>全局视频生成提示词</summary>${canSaveGlobalPrompt ?
       `<label>全局默认值<textarea id="global-video-prompt" rows="3" maxlength="2000" placeholder="例如：算式逐步展开，关键数字用浅黄色强调。">${esc(defaultVideoPrompt)}</textarea></label><button id="save-global-video-prompt">保存全局提示词</button><p id="global-prompt-status" class="notice" role="status"></p>` :
       `<p id="global-prompt-value">${esc(defaultVideoPrompt || "尚未设置全局提示词。")}</p>`}</details>
     </div>
     <div class="cards">${choices.map(templateCell).join("")}${bareCell()}</div>` +
-    actions("继续，提交稿件","",!findTemplate(state.templateId));
+    actions("下一步，提交稿件 →","",!findTemplate(state.templateId),'<span id="selected-style"></span>');
+  const updateStyle = () => {
+    const template = findTemplate(state.templateId);
+    $("selected-style").textContent = template ? "已选择 · "+template.name : "请选择一个模板，或选择「不使用模板」";
+  };
+  updateStyle();
+  $("prompt-toggle").onclick = event=>{
+    const panel = $("prompt-panel");
+    panel.hidden = !panel.hidden;
+    event.currentTarget.setAttribute("aria-expanded",String(!panel.hidden));
+  };
   const promptField = $("video-prompt");
   promptField.oninput = () => { state.videoPrompt = promptField.value; };
   const saveGlobal = $("save-global-video-prompt");
@@ -298,126 +297,34 @@ function templateScreen() {
     if (el) {
       el.style.backgroundColor = choice.bg;
       el.style.color = choice.ink;
+      const {canvas} = templateProduction(choice);
+      if (canvas) layoutThumbnail(el,choice,canvas);
     }
   }
   container.querySelectorAll("[data-template]").forEach(button => {
     button.onclick = () => {
       const nextTemplate = button.dataset.template;
-      if (state.templateId !== nextTemplate) invalidate(2);
-      state.templateId = nextTemplate;
+      if (state.templateId !== nextTemplate || state.templateSnapshot?.production!==findTemplate(nextTemplate)?.production) {
+        invalidate(state.slides?.length ? 3 : 2);
+        state.templateId = nextTemplate;
+        state.templateSnapshot = freezeTemplate(findTemplate(nextTemplate));
+        const production = templateProduction(state.templateSnapshot);
+        state.fontId = production.fontId || null;
+        state.fontName = production.fontName || null;
+        if (state.slides?.length) {
+          state.slides = state.slides.map(item=>productionSlide(item,templateProduction(),true));
+          state.reached = 3;
+        }
+        state.motion = null;
+      }
+      updateStyle();
       $("next").disabled = false;
       container.querySelectorAll("[data-template]").forEach(item => item.setAttribute("aria-pressed", String(item === button)));
     };
   });
   $("next").onclick = () => { if (findTemplate(state.templateId)) show(1,true); };
-}
-function bindDraftPlanning() {
-  const choices = [...scenes,...templates.filter(t => t.kind !== "video")];
-  const currentSlides = () => state.slides || state.draft.map(item => ({...structuredClone(item),centered:false}));
-  let slides = currentSlides();
-  const effectivePrompt = () => (state.videoPrompt || "").trim() || defaultVideoPrompt;
-  const promptChanged = () => effectivePrompt() !== (state.appliedVideoPrompt || "");
-  const needsPlanning = () => promptChanged() || slides.some(slide => !slide.plan);
-  const automaticPages = () => slides.map(slide => slide.plan ? slide : {...slide,autoFallback:true,plan:{layout:"auto",cues:[]}});
-  $("skip-plan").hidden = !needsPlanning();
-  usageHint("plan-usage",JSON.stringify(slides).length + effectivePrompt().length);
-  $("plan-scenes").onclick = async () => {
-    if (state.busy || !confirmedDraft()) return;
-    state.busy = true;
-    container.querySelectorAll("button,input,textarea").forEach(b => b.disabled = true);
-    $("plan-status").textContent = "正在分析稿件、分配图示和强调时点…";
-    let error = "";
-    try {
-      const slides = state.slides || state.draft;
-      const result = await api("/api/lesson/plan","POST",{
-        slides,styles:[...choices.map(t => t.id),"bare"],modelId:state.draftModel || null,videoPrompt:state.videoPrompt
-      });
-      invalidate(2);
-      const recommended = findTemplate(result.style);
-      if (recommended) state.templateId = recommended.id;
-      const fallback = new Set(result.fallbackPages);
-      if (!fallback.size) state.appliedVideoPrompt = result.videoPrompt ?? effectivePrompt();
-      state.slides = slides.map((slide,i) => fallback.has(i+1) && slide.plan ? slide :
-        {...slide,plan:result.pages[i],autoFallback:fallback.has(i+1)});
-      const autoPages = state.slides.filter(slide => slide.autoFallback).length;
-      const notice = recommended ? `推荐「${recommended.name}」${result.reason ? " · " + result.reason : ""}。` : "请选择画面模板后继续。";
-      state.recommendation = autoPages ? `${notice} ${autoPages} 页已用自动排版。` : notice;
-    } catch (e) { error = e.message; }
-    finally {
-      state.busy = false;
-      show(2);
-      if (error) $("plan-status").textContent = error;
-    }
-  };
-  let planning;
-  function review(pages,notice = "") {
-    Object.assign(state,{slides:pages,page:0,busy:false});
-    show(3,true);
-    $("review-plan-status").textContent = notice;
-  }
-  $("skip-plan").onclick = () => {
-    if (!planning && !confirmedDraft()) return;
-    planning?.abort();
-    slides = currentSlides();
-    review(automaticPages(),promptChanged() ? "已保留当前排版。返回审稿页生成画面即可应用新的提示词。" : "未规划的页面已用自动排版，可在逐页审图中调整。");
-  };
-  $("next").onclick = async () => {
-    if (state.busy || !confirmedDraft()) return;
-    slides = currentSlides();
-    const refreshPlans = promptChanged();
-    const pagesToPlan = slides.flatMap((slide,index) => refreshPlans || !slide.plan ? [index] : []);
-    if (!pagesToPlan.length) {
-      review(slides);
-      return;
-    }
-    state.busy = true;
-    planning = new AbortController();
-    const timeout = AbortSignal.timeout(30_000);
-    const signal = AbortSignal.any([planning.signal,timeout]);
-    const skip = $("skip-plan");
-    container.querySelectorAll("button,input,textarea").forEach(field => { if (field !== skip) field.disabled = true; });
-    $("steps").querySelectorAll("button").forEach(button => { button.disabled = true; });
-    const status = $("generate-scenes-status");
-    status.textContent = `正在用模型规划 ${pagesToPlan.length} 页。可随时先审图。`;
-    const elapsed = $("plan-elapsed");
-    const started = performance.now();
-    const updateElapsed = () => { elapsed.textContent = `已等待 ${Math.floor((performance.now()-started)/1000)} 秒`; };
-    elapsed.hidden = false;
-    updateElapsed();
-    const timer = setInterval(updateElapsed,1000);
-    skip.focus({preventScroll:true});
-    try {
-      const lesson = lessonPayload({slides,templateId:state.templateId,introSeconds:state.introSeconds});
-      const planned = await api("/api/lesson/plan-export","POST",{
-        ...lesson,slides:pagesToPlan.map(index => {
-          const {plan,...slide} = slides[index];
-          return refreshPlans ? {...slide,...(plan?.manualLayout && {plan:{layout:plan.layout,manualLayout:true,cues:[]}})} : slides[index];
-        }),modelId:state.draftModel || null,videoPrompt:state.videoPrompt
-      },false,signal);
-      if (planning.signal.aborted) return;
-      const pages = [...slides];
-      const fallback = new Set(planned.fallbackPages);
-      pagesToPlan.forEach((index,offset) => { pages[index] = {...planned.slides[offset],autoFallback:fallback.has(offset+1)}; });
-      if (!fallback.size) state.appliedVideoPrompt = planned.videoPrompt ?? effectivePrompt();
-      if (refreshPlans) invalidate(2);
-      const autoPages = planned.fallbackPages?.length;
-      review(pages,autoPages ? `${autoPages} 页已用自动排版，可在逐页审图中调整。` : "");
-    } catch (error) {
-      if (planning.signal.aborted) return;
-      if (timeout.aborted || error.status===504) {
-        review(automaticPages(),"模型响应超时，未规划的页面已用自动排版，可在逐页审图中调整。");
-      } else if (error.status===503 && !state.draftModel && [plantingSource,exampleSource].includes(state.source)) {
-        review(automaticPages());
-      } else {
-        state.busy = false;
-        show(2);
-        $("generate-scenes-status").textContent = error.message;
-      }
-    } finally {
-      clearInterval(timer);
-      planning = null;
-    }
-  };
+  $("quick-import").onclick=()=>{editPersonalTemplate();$("import-template").click();};
+  $("edit-personal-template").onclick = () => editPersonalTemplate();
 }
 function pageButtons(items) {
   return `<div class="pages" aria-label="画面列表">${items.map((item,index) => `<button data-page="${index}" ${index === state.page ? 'aria-current="true"' : ""} title="${esc(item.title)}">第 ${index + 1} 页</button>`).join("")}</div>`;
@@ -466,56 +373,161 @@ function loadReviewThumbnails() {
   });
 }
 
+let deletedSlide=null;
 function slideScreen() {
   const slide = state.slides[state.page];
-  container.innerHTML = intro("逐页确认画面", "检查内容和排版。修改单页时，其他画面会继续保留。", `画面审阅 · ${esc((findTemplate(state.templateId) || bareTemplate).name)}`) +
-    '<p class="notice" id="review-plan-status" role="status"></p>' +
+  const originalPlan = slide.plan;
+  const settings = templateProduction();
+  container.innerHTML = intro("编辑与审核", "", `${esc((findTemplate(state.templateId) || bareTemplate).name)}`) +
+    `<div class="panel split review-tools">
+      <details><summary>更多调整</summary><div class="split"><button id="retry-page">重做本页</button><button id="plan-scenes">重做全部分镜</button><button id="recommend-template">推荐模板</button></div></details>
+      <div class="split playback-options"><label>画面动画<select id="motion"><option value="speech">跟随旁白</option><option value="static">静态画面</option></select></label>
+      <label class="file-label">上传本机字体<input id="project-font" type="file" accept=".ttf,.otf,.ttc"></label>
+      ${state.fontId ? '<button id="reset-font">恢复默认字体</button>' : ''}</div>
+      <p class="notice" id="review-plan-status" role="status">共 ${state.slides.length} 页${state.fontId ? " · "+esc(state.fontName || "已使用上传字体") : ""}</p></div>` +
     `<div class="columns"><div class="panel"><div id="review-thumbnails" class="thumbnail-strip" aria-label="分镜缩略图">${state.slides.map((item,index) =>
       `<button data-page="${index}" aria-current="${index===state.page?"page":"false"}"><canvas width="240" height="135" aria-hidden="true"></canvas><span>${index+1} · ${esc(item.title)}</span>${item.autoFallback ? '<span class="hint">自动排版</span>' : ''}</button>`).join("")}</div><div class="canvas-holder"><canvas id="canvas" width="960" height="540" aria-label="当前课件画面"></canvas><video id="review-clip" controls playsinline hidden></video></div><button id="play-page">播放本页动画</button></div>
-    <aside class="panel"><h2>第 ${state.page + 1} 页设置</h2>${slide.autoFallback ? '<button id="retry-page">只重试本页分镜</button><p class="hint" id="review-model-usage"></p>' : ''}<label>图示方式<select id="layout"><option value="">按内容自动</option>${Object.entries(layouts).map(([id,name]) => `<option value="${id}" ${slide.plan?.layout === id ? "selected" : ""}>${name}</option>`).join("")}</select></label>
-    <p class="hint">${(slide.plan?.cues || []).map(c => esc(c.at)+" → "+esc(c.focus)).join("<br>")}</p><label>画面标题<input id="slide-title" value="${esc(slide.title)}" maxlength="64"></label><label>画面文字<textarea id="slide-text" rows="4" maxlength="128">${esc(slide.visual)}</textarea></label><label>文字对齐<select id="align"><option value="left">左对齐</option><option value="center" ${slide.centered ? "selected" : ""}>居中</option></select></label><button id="reset-slide">恢复本页文案</button><p id="message" class="notice" role="status"></p></aside></div>` +
-    actions("确认画面，去合成","返回审稿");
+    <aside class="panel"><h2>第 ${state.page + 1} 页</h2><label>图示方式<select id="layout"><option value="">按内容自动</option>${Object.entries(layouts).map(([id,name]) => `<option value="${id}" ${slide.plan?.layout === id ? "selected" : ""}>${name}</option>`).join("")}</select></label>
+    ${slide.aiConcept ? `<details class="ruled"><summary>分镜说明</summary><p class="hint">${esc(slide.aiConcept)}</p>
+      ${slide.aiVisual && slide.aiVisual!==slide.visual ? `<p class="hint">${esc(slide.aiVisual)}</p><button id="accept-ai-visual">采用建议文案</button>` : ""}</details>` : ""}
+    <details><summary>画面时序</summary><p class="hint" id="page-cues"></p></details><label>画面标题<input id="slide-title" value="${esc(slide.title)}" maxlength="64"></label><label>画面文字<textarea id="slide-text" rows="4" maxlength="128">${esc(slide.visual)}</textarea></label>${Object.keys(slide.variables || {}).map(name=>`<label>${esc(name)}<input data-variable="${esc(name)}" maxlength="128" value="${esc(slide.variables[name])}"></label>`).join("")}<label>制作说明<textarea id="slide-direction" rows="2" maxlength="1200">${esc(slide.direction)}</textarea></label><label>旁白与字幕<textarea id="slide-script" rows="5" maxlength="12000">${esc(slide.script)}</textarea></label><p class="hint">旁白按自然句合成。换行可明确断句。播放本页时由 Edge TTS 配音。</p><label>文字对齐<select id="align"><option value="left">左对齐</option><option value="center" ${slide.centered ? "selected" : ""}>居中</option></select></label>
+    <label class="file-label">${slide.image ? "更换本页图片" : "上传本页图片"}<input id="slide-image" type="file" accept=".png,.jpg,.jpeg"></label>
+    ${slide.image ? '<button id="remove-image">移除图片</button>' : ''}<button id="reset-slide">恢复本页初稿</button><p id="message" class="notice" role="status"></p></aside></div>` +
+    '<div class="actions"><button class="back" data-step="1">返回稿件</button><button class="primary" id="next">生成视频</button></div>';
+  if (settings.canvas) {
+    $("layout").closest("label").hidden = true;
+    $("align").closest("label").hidden = true;
+  }
+  const reviewHeader = container.querySelector(".intro");
+  reviewHeader.classList.add("review-heading");
+  addBatchReviewNavigation(reviewHeader);
+  reviewHeader.append(container.querySelector(".actions"));
+  $("review-thumbnails").before($("message"));
+  const strip=$("review-thumbnails");
+  const position=state.page,total=state.slides.length;
+  strip.insertAdjacentHTML("beforebegin",'<div class="layout-nav slide-sort"><strong>播放顺序 →</strong><span class="hint">拖动缩略图排序</span><button id="slide-left">← 前移</button><button id="slide-right">后移 →</button><button id="slide-delete">删除本页</button><button id="slide-restore">撤销删除</button></div>');
+  const cards=strip.querySelectorAll("[data-page]");
+  cards.forEach(card=>card.draggable=true);
+  const selected=cards[position];
+  if(selected)strip.scrollLeft=Math.max(0,selected.offsetLeft-strip.offsetLeft-(strip.clientWidth-selected.offsetWidth)/2);
+  function editPages(from,to){
+    if(state.busy || from<0 || from>=total || to===from || to>=total || (to<0 && total===1))return;
+    const [slide]=state.slides.splice(from,1),[draft]=state.draft.splice(from,1);
+    deletedSlide=null;
+    if(to<0){
+      deletedSlide={list:state.slides,slide,draft,from};
+      state.page=Math.min(from,total-2);
+    }else{
+      state.slides.splice(to,0,slide);state.draft.splice(to,0,draft || structuredClone(slide));state.page=to;
+    }
+    invalidate(3);show(3);
+  }
+  bindPageDrag(strip,"[data-page]",editPages);
+  $("slide-left").disabled=position===0;
+  $("slide-right").disabled=position===total-1;
+  $("slide-delete").disabled=total===1;
+  $("slide-restore").hidden=deletedSlide?.list!==state.slides;
+  $("slide-left").onclick=()=>editPages(position,position-1);
+  $("slide-right").onclick=()=>editPages(position,position+1);
+  $("slide-delete").onclick=()=>editPages(position,-1);
+  $("slide-restore").onclick=()=>{
+    const {from,slide,draft}=deletedSlide;
+    state.slides.splice(from,0,slide);state.draft.splice(from,0,draft || structuredClone(slide));
+    state.page=from;deletedSlide=null;invalidate(3);show(3);
+  };
+
   selectPages();
   const canvas = $("canvas");
   const status = $("message");
+  const pageCues = $("page-cues");
+  const pageCuesText = () => (slide.plan?.cues || []).map(c => c.at+" → "+c.focus).join(" / ");
+  pageCues.textContent = pageCuesText();
+  pageCues.parentElement.hidden = !pageCues.textContent;
   let revision = 0;
   let timer;
-  if ($("retry-page")) {
-    const button = $("retry-page");
-    const retryStatus = $("review-plan-status");
-    const updateUsage = () => usageHint("review-model-usage",JSON.stringify(slide).length);
-    updateUsage();
-    button.onclick = async () => {
-      const version = revision;
-      button.disabled = true;
-      retryStatus.textContent = "正在重新规划本页…";
-      try {
-        const result = await api("/api/lesson/plan-export","POST",{
-          ...lessonPayload(),slides:[slide],modelId:state.draftModel || null,videoPrompt:state.videoPrompt
-        },false,AbortSignal.timeout(30_000));
-        if (!canvas.isConnected) return;
-        if (version!==revision) retryStatus.textContent = "本页已编辑，请按最新内容重试。";
-        else if (result.fallbackPages?.length) retryStatus.textContent = "本次仍未得到可用分镜，已保留自动排版。";
-        else {
-          slide.plan = result.slides[0].plan;
-          delete slide.autoFallback;
-          invalidate(3);
-          show(3);
-          $("review-plan-status").textContent = "本页分镜已更新。";
-        }
-      } catch (error) {
-        if (canvas.isConnected) retryStatus.textContent = error.name==="TimeoutError" ? "等待模型响应超时，可以重试。" : error.message;
-      } finally {
-        button.disabled = false;
-        if (canvas.isConnected) updateUsage();
-      }
+  const reviewStatus = $("review-plan-status");
+  const planningButtons = [$("retry-page"),$("plan-scenes"),$("recommend-template")];
+  async function planPages(indexes,recommend=false) {
+    const version = revision;
+    const payload = {
+      ...lessonPayload(),slides:indexes.map(index=>{
+        const {plan,...page} = state.slides[index];
+        return plan?.manualLayout ? {...page,plan:{layout:plan.layout,manualLayout:true,cues:[]}} : page;
+      }),modelId:state.draftModel || null,videoPrompt:state.videoPrompt,creative:!recommend
     };
+    if (recommend) payload.styles = [...scenes,...templates.filter(item=>item.kind!=="video"),bareTemplate].map(item=>item.id);
+    planningButtons.forEach(button=>{ button.disabled = true; });
+    reviewStatus.textContent = "正在规划 "+indexes.length+" 页…";
+    try {
+      const result = await api(recommend ? "/api/lesson/plan" : "/api/lesson/plan-export","POST",payload,false,AbortSignal.timeout(30_000));
+      if (!canvas.isConnected) return;
+      if (version!==revision) { reviewStatus.textContent = "本页已有编辑，请按最新内容重试。"; return; }
+      const fallback = new Set(result.fallbackPages);
+      const recommended = recommend ? findTemplate(result.style) : null;
+      if (recommended) {
+        state.templateId = recommended.id;
+        state.motion = null;
+      }
+      indexes.forEach((index,offset)=>{
+        if (fallback.has(offset+1)) return;
+        if (recommend) return;
+        const {plan,aiConcept,aiVisual} = result.slides[offset];
+        if (aiConcept) Object.assign(state.slides[index],{plan,aiConcept,aiVisual,autoFallback:false});
+      });
+      state.appliedVideoPrompt = result.videoPrompt;
+      invalidate(3);
+      show(3);
+      const notice = recommend ? "" : fallback.size ? fallback.size+" 页缺少可用的 AI 分镜，可以逐页重试。" : "分镜已更新，可以预览和编辑。";
+      $("review-plan-status").textContent = (recommended ? "推荐「"+recommended.name+"」。"+(result.reason || "")+" " : "")+notice;
+    } catch (error) {
+      if (canvas.isConnected) reviewStatus.textContent = error.name==="TimeoutError" ? "等待模型超时，可重试生成。" : error.message;
+    } finally { planningButtons.forEach(button=>{ button.disabled = false; }); }
   }
+  planningButtons[0].onclick = () => planPages([state.page]);
+  planningButtons[1].onclick = () => planPages(state.slides.map((_,index)=>index));
+  planningButtons[2].onclick = () => planPages(state.slides.map((_,index)=>index),true);
+  function refreshReview(changes) {
+    changes();
+    invalidate(3);
+    show(3);
+  }
+  $("motion").value = state.motion || settings.motion;
+  $("motion").onchange = event => refreshReview(()=>{ state.motion = event.target.value; });
+  const resetFont = $("reset-font");
+  if (resetFont) resetFont.onclick = () => refreshReview(()=>{ state.fontId = state.fontName = null; });
+  $("project-font").onchange = async event => {
+    const field = event.currentTarget;
+    const file = field.files[0];
+    if (!file) return;
+    field.disabled = true;
+    reviewStatus.textContent = "正在验证字体…";
+    try {
+      const {id} = await productionRequest("font",file);
+      if (field.isConnected) refreshReview(()=>{ state.fontId = id; state.fontName = file.name; });
+    } catch (error) { if (field.isConnected) reviewStatus.textContent = error.message; }
+    finally { field.disabled = false; field.value = ""; }
+  };
+  $("slide-image").onchange = async event => {
+    const field = event.currentTarget;
+    const file = field.files[0];
+    if (!file) return;
+    field.disabled = true;
+    status.textContent = "正在上传图片…";
+    try {
+      const {id} = await productionRequest("image",file);
+      if (field.isConnected) refreshReview(()=>{ slide.image = id; });
+    } catch (error) { if (field.isConnected) status.textContent = error.message; }
+    finally { field.disabled = false; field.value = ""; }
+  };
+  const removeImage = $("remove-image");
+  if (removeImage) removeImage.onclick = () => refreshReview(()=>{ delete slide.image; });
   function paint(delay=0) {
     const version = ++revision;
     clearTimeout(timer);
-    if (!slide.title.trim() || !slide.visual.trim()) {
-      status.textContent = "补齐标题和画面文字后会自动刷新。";
+    const hasEmptyField = state.slides.some(item => !item.title.trim() || !item.visual.trim() || !item.script.trim());
+    $("play-page").disabled = hasEmptyField;
+    if (hasEmptyField) {
+      status.textContent = "补齐标题、画面文字和旁白后会自动刷新。";
       return;
     }
     status.textContent = "正在渲染成片画面…";
@@ -558,7 +570,11 @@ function slideScreen() {
     button.disabled = true;
     status.textContent = "正在生成这一页的配音和动画…";
     try {
-      const blob = await api("/api/render/lesson","POST",{...lessonPayload(),clip:state.page},true);
+      await saveProject();
+      if (!canvas.isConnected || version!==revision) return;
+      const blob = await api("/api/render/lesson","POST",{
+        ...lessonPayload(),clip:state.page,...(project.revision && {cacheProject:project.id})
+      },true);
       if (!canvas.isConnected || version!==revision) return;
       if (reviewClipUrl) URL.revokeObjectURL(reviewClipUrl);
       reviewClipUrl = URL.createObjectURL(blob);
@@ -571,7 +587,7 @@ function slideScreen() {
     } catch (error) {
       if (canvas.isConnected && version===revision) status.textContent = error.message;
     } finally {
-      button.disabled = false;
+      if (canvas.isConnected && version === revision) button.disabled = false;
     }
   };
   const edit = () => {
@@ -579,10 +595,22 @@ function slideScreen() {
     $("review-clip").hidden = true;
     canvas.hidden = false;
     $("message").textContent = "";
-    if (slide.plan && slide.visual !== $("slide-text").value) {
-      slide.plan.cues = slide.plan.cues.filter(c => $("slide-text").value.includes(c.focus));
+    const {value:visual} = $("slide-text");
+    const {value:script} = $("slide-script");
+    Object.assign(slide,{title:$("slide-title").value,visual,script,direction:$("slide-direction").value,centered:$("align").value === "center"});
+    if (originalPlan) {
+      const bySpeech = (left,right) => script.indexOf(left.at) - script.indexOf(right.at);
+      slide.plan = {
+        ...originalPlan,
+        cues:(originalPlan.cues || []).filter(c => visual.includes(c.focus) && script.includes(c.at)).sort(bySpeech),
+        ...(originalPlan.diagram && {diagram:{
+          ...originalPlan.diagram,
+          actions:(originalPlan.diagram.actions || []).filter(action => script.includes(action.at)).sort(bySpeech)
+        }})
+      };
     }
-    Object.assign(slide,{title:$("slide-title").value,visual:$("slide-text").value,centered:$("align").value === "center"});
+    pageCues.textContent = pageCuesText();
+    pageCues.parentElement.hidden = !pageCues.textContent;
     invalidate(3);
     paint(300);
   };
@@ -592,20 +620,29 @@ function slideScreen() {
     invalidate(3);
     show(3);
   };
-  $("slide-title").oninput = $("slide-text").oninput = $("align").onchange = edit;
+  $("slide-title").oninput = $("slide-text").oninput = $("slide-script").oninput = $("slide-direction").oninput = $("align").onchange = edit;
+  container.querySelectorAll("[data-variable]").forEach(field=>{
+    field.oninput = ()=>{ slide.variables[field.dataset.variable]=field.value; edit(); };
+  });
+  const acceptAI = $("accept-ai-visual");
+  if (acceptAI) acceptAI.onclick = () => {
+    $("slide-text").value = slide.aiVisual;
+    edit();
+    acceptAI.disabled = true;
+    scheduleSave();
+  };
   $("reset-slide").onclick = () => {
-    Object.assign(slide,{...structuredClone(state.draft[state.page]),centered:false,plan:structuredClone(state.draft[state.page].plan ?? null)});
-    slide.autoFallback = !slide.plan;
+    state.slides[state.page] = productionSlide(structuredClone(state.draft[state.page] || slide),settings);
     invalidate(3);
     show(3);
   };
   $("next").onclick = () => {
-    const blank = state.slides.findIndex(item => !item.title.trim() || !item.visual.trim());
+    const blank = state.slides.findIndex(item => !item.title.trim() || !item.visual.trim() || !item.script.trim());
     if (blank >= 0) {
-      $("message").textContent = `请补齐第 ${blank + 1} 页的标题和画面文字。`;
+      $("message").textContent = `请补齐第 ${blank + 1} 页的标题、画面文字和旁白。`;
       return;
     }
-    show(4,true);
+    renderVideo();
   };
 }
 const revisionScopes = {auto:"自动判断",visual:"画面与分镜",text:"文稿、旁白与字幕",both:"画面和文稿"};
@@ -614,7 +651,7 @@ function revisionPanel() {
   const choices = models.filter(m => modelKind(m)==="draft");
   return `<section class="panel ruled revision-panel">
     <div class="split"><h2>修改意见</h2>
-    <label>修改模型<select id="revision-model"><option value="">默认出稿模型</option>${choices.map(m => `<option value="${esc(m.id)}" ${state.draftModel===m.id?"selected":""}>${esc(m.name)}</option>`).join("")}</select></label></div>
+    <label>AI 模型<select id="revision-model"><option value="">默认 AI 模型</option>${choices.map(m => `<option value="${esc(m.id)}" ${state.draftModel===m.id?"selected":""}>${esc(m.name)}</option>`).join("")}</select></label></div>
     <label>修改范围<select id="revision-scope">${Object.entries(revisionScopes).map(([id,label]) =>
       `<option value="${id}" ${state.revisionScope===id?"selected":""}>${label}</option>`).join("")}</select></label>
     <textarea id="feedback" rows="3" maxlength="2000" aria-label="视频修改意见" placeholder="例如，把第 2 页的鸡兔移到右侧，把第 3 页的口播缩短成两句话。">${esc(state.feedback)}</textarea>
@@ -625,14 +662,16 @@ function revisionPanel() {
 }
 
 function versionSnapshot() {
-  const {video,slides,draft,source,templateId,introSeconds,revisionNote,recommendation} = state;
-  return {video,slides,draft,source,templateId,introSeconds,revisionNote,recommendation};
+  const {video,slides,draft,source,templateId,templateSnapshot,introSeconds,revisionNote,recommendation,fontId,fontName,motion} = state;
+  return {video,slides,draft,source,templateId,templateSnapshot,introSeconds,revisionNote,recommendation,fontId,fontName,motion};
 }
 
 function versionDifference(before,after) {
   const changes = [];
   if (before.templateId!==after.templateId) changes.push("画面模板");
   if (before.introSeconds!==after.introSeconds) changes.push("开场时长");
+  if (before.fontId!==after.fontId) changes.push("字体");
+  if (before.motion!==after.motion) changes.push("画面动画");
   const oldSlides = before.slides || [];
   for (const [index,slide] of after.slides.entries()) {
     const old = oldSlides[index] || {};
@@ -640,7 +679,7 @@ function versionDifference(before,after) {
       ["标题",slide.title!==old.title],
       ["画面文案",slide.visual!==old.visual],
       ["旁白和字幕",slide.script!==old.script],
-      ["画面与分镜",JSON.stringify([slide.appearance,slide.plan,slide.centered])!==JSON.stringify([old.appearance,old.plan,old.centered])]
+      ["画面与分镜",JSON.stringify([slide.appearance,slide.plan,slide.centered,slide.image])!==JSON.stringify([old.appearance,old.plan,old.centered,old.image])]
     ].filter(([,changed]) => changed).map(([label]) => label);
     if (fields.length) changes.push("第 " + (index+1) + " 页 · " + fields.join("、"));
   }
@@ -648,7 +687,7 @@ function versionDifference(before,after) {
 }
 
 function exportScreen() {
-  container.innerHTML = intro("渲染并导出教学视频", "按已审定的分镜合成视频。成片后会调用所选文字模型复核稿件与分镜。", "成片制作") +
+  container.innerHTML = intro("生成与导出", "生成完成后可直接播放、下载或修改。", "成片制作") +
     `<div class="columns"><div class="panel">${state.video ? `<div class="canvas-holder"><video controls playsinline src="${esc(lessonURL(state.video.url))}"></video></div>` : `${pageButtons(state.slides)}<div class="canvas-holder"><canvas id="canvas" width="960" height="540" aria-label="已确认的画面"></canvas></div>`}
     <div class="ruled"><span class="pill">1080p · 16:9 · 有声 MP4</span><p id="export-status" class="hint" role="status">${state.video ? "教学视频已生成。" : "生成后可在这里播放和下载成片。"}</p><progress id="progress" hidden aria-label="正在渲染视频"></progress><button id="cancel-render" hidden>取消生成</button>
     ${state.video?.quality?.checked ? `<details class="ruled"><summary>成片检查 · ${state.video.quality.warnings.length ? "有提示" : "通过"}</summary>
@@ -669,7 +708,7 @@ function exportScreen() {
       </div>
     </details>` : ""}
     ${videoVersions.length ? `<div class="panel ruled split"><label>历史成片<select id="saved-video"><option value="">选择版本</option>${videoVersions.map((v,index) => `<option value="${esc(v.id)}">第 ${videoVersions.length-index} 版 · ${esc(v.created_at)}</option>`).join("")}</select></label><button id="restore-saved">打开版本</button></div>` : ""}
-    <div class="actions"><button class="back" data-step="3">返回审图</button><button id="render-video" class="${state.video ? "" : "primary"}">${state.video ? "重新渲染" : "生成教学视频"}</button>${state.video ? `<a class="download primary" href="${esc(lessonURL(state.video.url))}" download="教学讲解.mp4">下载 MP4</a>` : ""}</div>${state.video ? revisionPanel() : ""}`;
+    <div class="actions"><button class="back" data-step="3">返回审图</button><button id="render-video" class="${state.video ? "" : "primary"}">${state.video ? "重新渲染" : "生成视频"}</button>${state.video ? `<a class="download primary" href="${esc(lessonURL(state.video.url))}" download="教学讲解.mp4">下载 MP4</a>` : ""}</div>${state.video ? revisionPanel() : ""}`;
   if (!state.video && !state.busy) {
     const canvas = $("canvas");
     const status = $("export-status");
@@ -706,7 +745,8 @@ function exportScreen() {
     status.textContent = "正在合成当前页旁白…";
     try {
       const blob = await api("/api/render/lesson","POST",{
-        title:"试听",source:"",slides:[state.slides[state.page]],audioOnly:true
+        title:"试听",source:"",slides:[state.slides[state.page]],audioOnly:true,
+        ...(project.revision && {cacheProject:project.id})
       },"audio");
       if (!button.isConnected) return;
       if (audioUrl) URL.revokeObjectURL(audioUrl);
@@ -736,7 +776,7 @@ function exportScreen() {
       const snapshot = await api(prefix);
       discardPrevious();
       previousVersion = versionSnapshot();
-      Object.assign(state,snapshot,{page:0,video:{id,url:prefix+"/video",quality:snapshot.quality}});
+      Object.assign(state,{fontId:null,fontName:null,motion:null,templateSnapshot:snapshot.canvas ? {id:snapshot.templateId,...snapshot.theme,production:JSON.stringify({canvas:snapshot.canvas})} : null},snapshot,{page:0,video:{id,url:prefix+"/video",quality:snapshot.quality}});
       state.busy = false;
       show(4);
     } catch (error) {
@@ -749,7 +789,7 @@ function exportScreen() {
   $("render-video").onclick = () => renderVideo();
   if (!state.video) return;
   if (state.draftModel && !$("revision-model").value) {
-    $("revision-status").textContent = "原模型已不可用，请重新选择修改模型。";
+    $("revision-status").textContent = "原模型已不可用，请重新选择 AI 模型。";
     $("revision-model").selectedIndex = -1;
   }
   $("revision-model").onchange = e => {
@@ -786,14 +826,17 @@ function exportScreen() {
     $("export-status").textContent = "已切换版本，讲稿与分镜已同步。";
   };
 }
-function lessonPayload(version=state) {
-  const title = $("project-title").value.trim();
-  const topic = title && title !== "未命名项目" ? title : state.source.includes("植树") ? "植树问题" : /鸡兔同笼|鸡和兔/.test(state.source) ? "鸡兔同笼" : version.slides[0].title.slice(0,100);
-  const {id,kind,bg,ink,accent} = findTemplate(version.templateId) || bareTemplate;
+function lessonPayload(version=state,title=$("project-title").value.trim()) {
+  const source = version.source ?? state.source;
+  const topic = title && title !== "未命名项目" ? title : source.includes("植树") ? "植树问题" : /鸡兔同笼|鸡和兔/.test(source) ? "鸡兔同笼" : version.slides[0].title.slice(0,100);
+  const template = version.templateSnapshot?.id===version.templateId ? version.templateSnapshot : findTemplate(version.templateId) || bareTemplate;
+  const {id,kind,bg,ink,accent} = template;
+  const {canvas} = templateProduction(template);
   const theme = kind === "video" || id === "board" ? undefined : {bg,ink,accent:id === "bare" ? ink : accent};
   return {
-    title:topic,source:state.source,slides:version.slides,theme,style:kind === "video" ? "board" : id,
-    introSeconds:version.introSeconds ?? .8
+    title:topic,source,slides:version.slides,canvas,theme,style:kind === "video" ? "board" : id,
+    introSeconds:version.introSeconds ?? .8,
+    ...(version.fontId && {fontId:version.fontId}),motion:version.motion || templateProduction(template).motion
   };
 }
 function followRenderProgress(job,signal,report) {
@@ -826,10 +869,11 @@ function followRenderProgress(job,signal,report) {
 async function renderVideo(feedback="") {
   if (state.busy) return;
   state.busy = true;
-  show(4);
+  show(4,true);
   container.querySelectorAll("button, select, textarea").forEach(el => { el.disabled = true; });
   $("project-title").disabled = $("open-models").disabled = true;
   $("progress").hidden = false;
+  if (!state.video) { $("canvas").parentElement.hidden = true; container.querySelector(".pages").hidden = true; }
   generationAbort = new AbortController();
   const signal = generationAbort.signal;
   const cancel = $("cancel-render");
@@ -843,9 +887,13 @@ async function renderVideo(feedback="") {
   let stopProgress;
   let createdVideo;
   try {
+    const count = await fillMissingScenes(state,$("project-title").value.trim(),state.draftModel || null,
+      (done,total)=>report("正在准备画面 "+done+" / "+total+"…"),state.videoPrompt,signal,saveProject);
+    if (count!==state.slides.length) throw new Error("部分画面未完成，请重试生成。");
+    signal.throwIfAborted();
     let candidate = versionSnapshot();
     if (feedback) {
-      report("正在将修改意见提交给文字模型…");
+      report("正在将修改意见提交给 AI 模型…");
       const result = await api("/api/lesson/revise","POST",{
         feedback,scope:state.revisionScope || "auto",modelId:state.draftModel || null,slides:state.slides,style:state.templateId,
         styles:[...scenes,...templates.filter(t => t.kind!=="video"),bareTemplate].map(t => t.id),
@@ -856,8 +904,8 @@ async function renderVideo(feedback="") {
       if (result.changed.length) changes.push("第 " + result.changed.join("、") + " 页");
       if (result.style!==state.templateId) changes.push(findTemplate(result.style).name);
       if (result.introSeconds!==(state.introSeconds ?? .8)) changes.push("开场 " + result.introSeconds + " 秒");
-      candidate = {
-        slides:result.slides,templateId:result.style,introSeconds:result.introSeconds,
+      candidate = {...candidate,
+        slides:result.slides.map((slide,i)=>({...slide,variables:state.slides[i]?.variables})),templateId:result.style,introSeconds:result.introSeconds,
         draft:state.draft.map((page,index) => {
           const prior = state.slides[index];
           const next = result.slides[index];
@@ -873,7 +921,7 @@ async function renderVideo(feedback="") {
     const job = crypto.randomUUID();
     stopProgress = followRenderProgress(job,signal,report);
     const video = await api("/api/render/lesson","POST",{
-      ...lessonPayload(candidate),job,archive:{projectId:project.id,templateId:candidate.templateId,draft:candidate.draft}
+      ...lessonPayload(candidate),job,archive:{projectId:project.id,templateId:candidate.templateId,draft:candidate.draft,requireCreative:true}
     },false,signal);
     videoVersions = [{id:video.id,created_at:new Date().toLocaleString("zh-CN")},...videoVersions];
     if (feedback) {
@@ -894,7 +942,7 @@ async function renderVideo(feedback="") {
     $("project-title").disabled = false;
     $("open-models").disabled = !connected;
     show(4);
-    if (failure) report(failure);
+    if (failure) { report(failure); $("export-status").scrollIntoView({block:"center"}); }
     else if (feedback) container.querySelector("video")?.scrollIntoView({behavior:"smooth",block:"center"});
   }
   if (createdVideo) reviewGeneratedVersion(createdVideo,project.id,state.draftModel || null);
@@ -925,7 +973,7 @@ async function reviewGeneratedVersion(video,projectId,modelId) {
 
 
 const defaultConfig = {
-  name:"DeepSeek 出稿",model:"deepseek-v4.1-flash",endpoint:"https://token.aitoolbox.xin/v1/chat/completions",
+  name:"DeepSeek",model:"deepseek-v4.1-flash",endpoint:"https://token.aitoolbox.xin/v1/chat/completions",
   auth:"Bearer Token",authHeader:""
 };
 function authFields() {
@@ -953,7 +1001,7 @@ function openModels() {
   const selected = $("draft-model")?.value || state.draftModel;
   $("saved-models").value = available.some(model => model.id === selected) ? selected : "";
   loadModel($("saved-models").value);
-  $("models").showModal();
+  showToolPage($("models"));
 }
 function getConfig() {
   if (!form.reportValidity()) return null;
@@ -974,9 +1022,17 @@ $("model-preset").onchange = event => {
   form.elements.auth.value = defaultConfig.auth;
   authFields();
 };
-$("open-models").onclick = openModels;
-$("close-models").onclick = () => $("models").close();
-$("models").addEventListener("close", () => { $("api-key").value = ""; });
+$("studio-home").onclick = () => {
+  if (activeTool) returnToEditor();
+  else window.scrollTo(0,0);
+};
+$("open-models").onclick = () => {
+  if (activeTool?.page.id==="models") return;
+  returnToEditor();
+  openModels();
+};
+$("close-models").onclick = () => returnToEditor();
+$("models").addEventListener("leave", () => { $("api-key").value = ""; });
 $("saved-models").onchange = event => loadModel(event.target.value);
 form.elements.auth.onchange = authFields;
 $("test-model").onclick = () => {
@@ -1002,7 +1058,7 @@ form.onsubmit = async event => {
     const saved = await api("/api/models/" + id,"PUT",{...config,key,clearKey:$("clear-key").checked && !key});
     models = [...models.filter(model => model.id !== id),saved];
     state.draftModel = id;
-    $("models").close();
+    returnToEditor();
     if (state.step === 1 || state.step === 4) show(state.step);
     scheduleSave();
   } catch (error) {
@@ -1023,9 +1079,9 @@ async function api(path,method = "GET",data,binary = false,signal) {
     connected = false;
     clearTimeout(saveTimer);
     $("api-key").value = "";
-    $("models").close();
+    returnToEditor();
     $("open-models").disabled = $("save-project").disabled = true;
-    $("workbench-tools").hidden = $("steps").hidden = container.hidden = true;
+    $("editor-view").hidden = $("workbench-tools").hidden = $("steps").hidden = container.hidden = true;
     $("user-auth-alert").hidden = false;
     throw new Error("请重新登录。");
   }
@@ -1037,8 +1093,8 @@ async function api(path,method = "GET",data,binary = false,signal) {
   return result;
 }
 function projectSnapshot() {
-  const {source,draft,slides,templateId,page,step,reached,draftModel,recommendation,feedback,introSeconds,revisionNote,revisionScope,videoPrompt,appliedVideoPrompt} = state;
-  return {title:$("project-title").value.trim() || "未命名项目",content:{workflowVersion:2,source,draft,slides,templateId,page,step,reached,draftModel,recommendation,feedback,introSeconds,revisionNote,revisionScope,videoPrompt,appliedVideoPrompt,videoId:state.video?.id}};
+  const {source,draft,slides,templateId,templateSnapshot,page,step,reached,draftModel,recommendation,feedback,introSeconds,revisionNote,revisionScope,videoPrompt,appliedVideoPrompt,fontId,fontName,motion} = state;
+  return {title:$("project-title").value.trim() || "未命名项目",content:{workflowVersion:2,source,draft,slides,templateId,templateSnapshot,page,step,reached,draftModel,recommendation,feedback,introSeconds,revisionNote,revisionScope,videoPrompt,appliedVideoPrompt,fontId,fontName,motion,videoId:state.video?.id}};
 }
 function listProjects() {
   $("project-list").innerHTML = '<option value="">新建项目</option>' + projectList.map(item => `<option value="${esc(item.id)}">${esc(item.title)}</option>`).join("");
@@ -1062,7 +1118,7 @@ async function saveProject() {
   const snapshot = projectSnapshot();
   const serialized = JSON.stringify(snapshot);
   if (serialized === lastSaved || (!project.revision && !snapshot.content.source.trim() && !$("project-title").value.trim())) return;
-  $("save-status").textContent = "正在保存…";
+  $("save-status").hidden = true;
   pendingSave = api("/api/projects/" + project.id,"PUT",{...snapshot,revision:project.revision}).then(result => {
     project.revision = result.revision;
     lastSaved = serialized;
@@ -1073,13 +1129,26 @@ async function saveProject() {
   try {
     await pendingSave;
   } catch (error) {
+    $("save-status").hidden = false;
     $("save-status").textContent = error.message;
+    if(sharedWorkspace && error.status===409){
+      $("save-status").textContent="其他人已更新或删除这条作品，你的编辑未覆盖服务器。";
+      const copy=document.createElement("button");
+      copy.textContent="另存为新作品";
+      copy.onclick=()=>{
+        project={id:crypto.randomUUID(),revision:0};lastSaved="";
+        $("project-title").value=($("project-title").value.slice(0,94)||"未命名")+" · 副本";
+        state.video=null;videoVersions=[];
+        saveProject().then(()=>show(state.step,true)).catch(()=>{});
+      };
+      $("save-status").append(copy);
+    }
     throw error;
   } finally {
     pendingSave = null;
   }
 }
-async function switchProject(id) {
+async function switchProject(id,targetStep) {
   if (switching || state.busy) {
     listProjects();
     return;
@@ -1097,7 +1166,8 @@ async function switchProject(id) {
     discardPrevious();
     const content = record?.content || {};
     const {template:legacyTemplate,...saved} = content;
-    Object.assign(state,{source:"",draft:[],slides:null,templateId:null,page:0,step:0,reached:0,video:null,recommendation:"",draftModel:null,feedback:"",introSeconds:.8,revisionNote:"",revisionScope:"auto",videoPrompt:"",appliedVideoPrompt:""},saved);
+    Object.assign(state,{source:"",draft:[],slides:null,templateId:null,templateSnapshot:null,page:0,step:0,reached:0,video:null,recommendation:"",draftModel:null,feedback:"",introSeconds:.8,revisionNote:"",revisionScope:"auto",videoPrompt:"",appliedVideoPrompt:"",fontId:null,fontName:null,motion:null},saved);
+    if (sharedWorkspace && !models.some(m=>m.id===state.draftModel)) state.draftModel=null;
     if (!Object.hasOwn(saved,"templateId") && legacyTemplate === -1) state.templateId = bareTemplate.id;
     if (record && saved.workflowVersion!==2) {
       if (state.step===0) state.step = 1;
@@ -1118,9 +1188,11 @@ async function switchProject(id) {
     project = record ? {id:record.id,revision:record.revision} : {id:crypto.randomUUID(),revision:0};
     $("project-title").value = record?.title || "";
     lastSaved = record ? JSON.stringify(projectSnapshot()) : "";
+    $("save-status").hidden = !needsTemplate;
     $("save-status").textContent = needsTemplate ? "请重新选择模板。稿件和逐页编辑已保留。" : record ? "已从服务器打开" : "项目会自动保存";
-    show(state.step,true);
+    show(state.slides?.length && !needsTemplate ? targetStep ?? state.step : state.step,true);
   } catch (error) {
+    $("save-status").hidden = false;
     $("save-status").textContent = error.message;
   } finally {
     listProjects();
@@ -1134,6 +1206,9 @@ async function initialize() {
   show(0);
   try {
     const user = await api("/api/me");
+    sharedWorkspace=!!user.publicGuest;
+    $("shared-work").hidden=!sharedWorkspace;
+    $("shared-work").onclick=openSharedWork;
     const [loadedModels,loadedProjects,loadedTemplates,promptConfig] = await Promise.all([
       api("/api/models"),api("/api/projects"),api("/api/templates").catch(() => null),api("/api/lesson/video-prompt").catch(() => null)
     ]);
@@ -1146,12 +1221,14 @@ async function initialize() {
     $("open-models").disabled = $("save-project").disabled = false;
     connected = true;
     $("new-workbench-video").disabled = false;
-    if (state.step===0 && !state.templateId && projectList.length) await switchProject(projectList[0].id);
+    $("open-batch").disabled = false;
+    if (!sharedWorkspace && state.step===0 && !state.templateId && projectList.length) await switchProject(projectList[0].id);
     else if (state.step <= 1 && !state.busy) show(state.step);
     listProjects();
-    $("save-status").textContent = "项目会自动保存";
+    $("save-status").hidden = true;
     scheduleSave();
   } catch (error) {
+    $("save-status").hidden = false;
     $("save-status").textContent = error.message;
   }
 }
@@ -1161,6 +1238,7 @@ container.addEventListener("click",scheduleSave);
 $("project-title").addEventListener("input",scheduleSave);
 $("project-list").onchange = event => switchProject(event.target.value);
 $("new-workbench-video").onclick = () => switchProject(null);
+$("open-batch").onclick = () => { if (!activeTool?.page.querySelector("#batch-items")) { returnToEditor(); openBatch(); } };
 $("save-project").onclick = () => { saveProject().catch(() => {}); };
 window.addEventListener("pagehide",() => { $("api-key").value = ""; });
 window.addEventListener("pageshow",event => { if (event.persisted) location.reload(); });

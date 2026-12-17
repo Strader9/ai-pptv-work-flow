@@ -1,8 +1,10 @@
 """Render an editable lesson's script, board animations and narration to an MP4."""
 from functools import lru_cache
 import asyncio
+import base64
 import hashlib
 import uuid
+from io import BytesIO
 from itertools import groupby
 import json
 import math
@@ -16,16 +18,19 @@ import sys
 import tempfile
 import wave
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 W, H = 1920, 1080
 COLORS = {"chalk": "#f7f4db", "highlight": "#f5d58c", "mint": "#a9e4cb", "dim": "#dcdfc6"}
 FONT_DIRECTORY = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
 FONT_FILES = [FONT_DIRECTORY / "msyh.ttc", FONT_DIRECTORY / "msyhbd.ttc"]
+PROJECT_FONT = None
 
 
 @lru_cache(maxsize=96)
 def font(size, bold=False):
+    if PROJECT_FONT is not None:
+        return ImageFont.truetype(BytesIO(PROJECT_FONT), size)
     return ImageFont.truetype(str(FONT_FILES[bold]), size)
 
 
@@ -75,12 +80,22 @@ def board_background():
 
 def caption_chunks(script):
     result = []
-    for part in re.findall(r"[^。！？；\r\n]+[。！？；]?|[。！？；]", script):
-        part = part.strip()
+    stops = r'(?:[。！？；!?]+|;(?=\s)|\.(?=\s+[A-Z]))[”’）)\]】"]*|\r?\n'
+    ends = [match.end() for match in re.finditer(stops, script)] + [len(script)]
+    start = 0
+    for end in ends:
+        part = script[start:end].strip()
+        start = end
         while len(part) > 28:
             split = max((i+1 for i,c in enumerate(part[:28]) if i >= 9 and c in "，、：, "), default=26)
-            while split > 10 and part[split-1].isdigit() and part[split].isdigit():
+            while split > 10:
+                left, right = part[split-1:split+1]
+                if not (left.isascii() and right.isascii() and
+                        (left.isalnum() or left in ".-") and (right.isalnum() or right in ".-")):
+                    break
                 split -= 1
+            if split == 10:
+                split = 28
             result.append(part[:split])
             part = part[split:].strip()
         if part:
@@ -371,10 +386,143 @@ def tree_at_page_end(data,scene,background,problem,state,stop_before_last=False)
     return state
 
 
+def canvas_layers(data,scene):
+    pages = data["canvas"]["pages"]
+    role = "cover" if scene == 0 else "last" if scene+1 == len(data["slides"]) else "body"
+    return pages.get(str(scene+1),pages.get(role,pages["body"]))
+
+
+@lru_cache(maxsize=96)
+def layer_face(kind,size):
+    if kind=="project":
+        return font(size)
+    return ImageFont.truetype(str(FONT_FILES[kind=="bold"]),size)
+
+
+def canvas_content(slide,scene,layer):
+    key = layer["field"]
+    if key.startswith("var:"):
+        return (slide.get("variables") or {}).get(key[4:],"")
+    if key=="fixed":
+        return layer["text"]
+    if key=="number":
+        return f"{scene+1:02}"
+    return slide.get(key,"")
+
+
+def layer_image(data,scene,l,focus=""):
+    w,h = l["w"]*2,l["h"]*2
+    slide = data["slides"][scene]
+    key = l["field"]
+    if key=="rect":
+        return Image.new("RGBA",(w,h),l["color"])
+    img=Image.new("RGBA",(w,h))
+    if key in ("image","logo","artwork"):
+        original=data["_artwork"].get(l.get("asset") or slide.get("image"))
+        if original is None:
+            return None
+        if l.get("fit")=="cover":
+            return ImageOps.fit(original,(w,h),Image.Resampling.LANCZOS)
+        if l.get("fit")=="fill":
+            return original.resize((w,h),Image.Resampling.LANCZOS)
+        pic=ImageOps.contain(original,(w,h),Image.Resampling.LANCZOS)
+        img.paste(pic,((w-pic.width)//2,(h-pic.height)//2))
+        return img
+    text=canvas_content(slide,scene,l)
+    if not text:
+        return None
+    for size in range(l["size"]*2,19,-2):
+        face=layer_face(l["font"],size)
+        lines=wrapped(text,face,w)
+        dy=round(size*1.34)
+        if len(lines)*dy<=h and all(face.getlength(line)<=w for line in lines):
+            break
+    else:
+        raise LessonLayoutError("Text exceeds the bound field")
+    d=ImageDraw.Draw(img)
+    start=(h-dy*len(lines))//2
+    offset=0
+    begin=text.replace("\n","").find(focus) if focus and key=="visual" else -1
+    for n,line in enumerate(lines):
+        x=(w-face.getlength(line))*{"left":0,"center":.5,"right":1}[l["align"]]
+        d.text((x,start+n*dy+round(size*.12)),line,font=face,fill=l["color"],anchor="lt")
+        a,b=max(0,begin-offset),min(len(line),begin+len(focus)-offset)
+        if begin>=0 and a<b:
+            bottom=start+(n+1)*dy-4
+            d.line((x+face.getlength(line[:a]),bottom,x+face.getlength(line[:b]),bottom),
+                   fill=data.get("theme",{}).get("accent","#5046db"),width=5)
+        offset+=len(line)
+    return img
+
+
+def fixed_frame(data,scene,caption,t=None,focus=""):
+    if data.get("_canvas_scene")!=(scene,focus):
+        data["_canvas_scene"]=(scene,focus)
+        data["_layers"]=[(l,layer_image(data,scene,l,focus)) for l in canvas_layers(data,scene)]
+    image=Image.new("RGB",(W,H),data.get("theme",{}).get("bg","#ffffff"))
+    for l,pic in data["_layers"]:
+        if pic is None:
+            continue
+        opacity,shift=1,0
+        if t is not None:
+            if not l["start"]<=t<=l["end"]:
+                continue
+            a=min(1,(t-l["start"])/5)
+            b=min(1,(l["end"]-t)/5)
+            opacity=min(a if l["enter"]!="none" else 1,b if l["exit"]!="none" else 1)
+            shift=round(32*((1-a if l["enter"]=="rise" else 0)-(1-b if l["exit"]=="rise" else 0)))
+        mask=pic.getchannel("A")
+        if opacity<1:
+            mask=mask.point(lambda p:round(p*opacity))
+        image.paste(pic,(2*l["x"],2*l["y"]+shift),mask)
+    d=ImageDraw.Draw(image)
+    half=min(840,max(180,round(font(43,True).getlength(caption)/2+60)))
+    d.rounded_rectangle((960-half,894,960+half,1006),22,fill="#172036")
+    block(d,(1000-half,906,2*half-80,88),caption,"#ffffff",43)
+    return image
+
+
+def canvas_frames(data,segments,timing,fps):
+    durations=[0]*len(data["slides"])
+    for (scene,_),n in zip(segments,timing):
+        durations[scene]+=n
+    elapsed=[0]*len(durations)
+    cursors=[0]*len(durations)
+    focus=""
+    for (scene,caption),n in zip(segments,timing):
+        if not elapsed[scene]:
+            focus=""
+        slide=data["slides"][scene]
+        start=slide["script"].index(caption,cursors[scene])
+        cursors[scene]=start+len(caption)
+        triggers={}
+        if data.get("motion")!="static":
+            for cue in (slide.get("plan") or {}).get("cues",[]):
+                at=slide["script"].find(cue["at"])
+                if start<=at<cursors[scene]:
+                    triggers[min(n-1,round(caption_offset(data,scene,start,caption,at,n,fps)))]=cue["focus"]
+        previous=None
+        layers=canvas_layers(data,scene)
+        for i in range(n):
+            t=None if data.get("motion")=="static" else 100*(elapsed[scene]+i)/max(1,durations[scene]-1)
+            delta=100/max(1,durations[scene]-1)
+            if i in triggers:
+                focus=triggers[i]
+                previous=None
+            if previous is None or (t is not None and any(
+                    l["start"]<=t<=l["start"]+5+delta or l["end"]-5<=t<=l["end"]+delta for l in layers)):
+                previous=fixed_frame(data,scene,caption,t,focus)
+            yield previous
+        elapsed[scene]+=n
+
+
 def movie_frames(data,background,segments,timing,problem,fps):
     # Keep the poster frame free of captions, rulers and teaching overlays.
     for _ in range(opening_frames(fps,data.get("introSeconds",.8))):
         yield background
+    if data.get("canvas"):
+        yield from canvas_frames(data,segments,timing,fps)
+        return
     durations = [0]*len(data["slides"])
     for (scene,_),length in zip(segments,timing):
         durations[scene] += length
@@ -395,11 +543,16 @@ def movie_frames(data,background,segments,timing,problem,fps):
         if first:
             elapsed = cursor = 0
         slide = data["slides"][scene]
+        if data.get("motion")=="static":
+            still = render_frame(background,data,scene,caption,1,1,problem,"finish","")
+            for _ in range(count):
+                yield still
+            continue
         script = slide["script"]
         start = script.index(caption,cursor)
         end = start+len(caption)
         layout = layout_for(slide,problem)
-        composed = (slide.get("plan") or {}).get("diagram")
+        composed = None if slide.get("image") else (slide.get("plan") or {}).get("diagram")
         tree = layout=="trees" and not composed
         stage = tree_stage(slide,caption,cursor)
         waiting_for_length = False
@@ -414,10 +567,10 @@ def movie_frames(data,background,segments,timing,problem,fps):
         positions = [(script.index(c["at"]),c["focus"]) for c in cues]
         cuts = {0,count}
         for at,_ in positions:
-            if start<at<end:
+            if start<=at<end:
                 cuts.add(math.ceil(caption_offset(data,scene,start,caption,at,count,fps)))
         fractions = []
-        diagram = None if composed else lesson_array(data,scene)
+        diagram = None if composed or slide.get("image") else lesson_array(data,scene)
         count_cues = []
         if diagram:
             rows,cols,vertical,_ = diagram
@@ -451,7 +604,7 @@ def movie_frames(data,background,segments,timing,problem,fps):
         ordered = sorted(cuts)
         for a,b in zip(ordered,ordered[1:]):
             def spoken(at):
-                return at<=start or (at<end and caption_offset(data,scene,start,caption,at,count,fps)<=a)
+                return at<start or (at<end and caption_offset(data,scene,start,caption,at,count,fps)<=a)
             focus = next((word for at,word in reversed(positions) if spoken(at)),"")
             progress = (elapsed+a)/durations[scene]
             if count_cues:
@@ -464,30 +617,14 @@ def movie_frames(data,background,segments,timing,problem,fps):
                 base.paste(background.crop(box),box)
             # Cache static artwork. Only changed regions need a reveal or dissolve.
             before = prev if prev is not None else background
-            transition = min(b-a,15 if first and a==0 else 10)
+            transition = min(b-a,10)
             for k in range(a,b):
                 age = k-a
                 image = base.copy()
-                if age<transition-1:
+                if age<transition-1 and not (first and not a) and not positions:
                     f = smooth((age+1)/transition)
-                    if first and not a:
-                        # Erase outgoing lettering before bringing the new line up.
-                        box = (160,80,1760,505 if tree else 833)
-                        clear = background.crop(box)
-                        outgoing = before.crop(box)
-                        incoming = base.crop(box)
-                        if f<.4:
-                            layer = Image.blend(outgoing,clear,f/.4)
-                        else:
-                            q = (f-.4)/.6
-                            layer = Image.blend(clear,incoming,q)
-                        image.paste(layer,box)
-                    else:
-                        box = (160,320,1760,505 if tree else 833)
-                        image.paste(Image.blend(before.crop(box),base.crop(box),f),box)
-                    if not a:
-                        box = (150,840,1770,1000)
-                        image.paste(Image.blend(before.crop(box),base.crop(box),smooth((age+1)/6)),box)
+                    box = (160,320,1760,505 if tree else 833)
+                    image.paste(Image.blend(before.crop(box),base.crop(box),f),box)
                 if composed and slide.get("appearance",{}).get("showIllustrations",True):
                     draw_diagram(image,composed,frame/fps,schedules[scene])
                 elif waiting_for_length:
@@ -498,13 +635,6 @@ def movie_frames(data,background,segments,timing,problem,fps):
                     next_state = path_state
                     if slide.get("appearance",{}).get("showIllustrations",True):
                         next_state = animate_path(image,problem,style,ink,accent,stage,k/max(1,count-1),frame/fps,path_state)
-                else:
-                    # Reading marker follows the spoken line without moving the text.
-                    half = min(770,max(205,round(font(43,True).getlength(caption)/2+60)))
-                    y = 934 if style in ("board","grid") else 969
-                    x = 1000-half
-                    distance = (half-40)*2*min(1,k/max(1,count-6))
-                    ImageDraw.Draw(image).rounded_rectangle((x,y,x+distance+3,y+3),2,fill=accent)
                 yield image
                 frame += 1
             prev = base
@@ -516,6 +646,8 @@ def movie_frames(data,background,segments,timing,problem,fps):
 
 
 def layout_for(item,problem):
+    if item.get("image"):
+        return "text"
     layout = (item.get("plan") or {}).get("layout")
     if layout and layout!="auto":
         return "text" if layout == "trees" and not problem else layout
@@ -861,31 +993,68 @@ def caption_offset(data,scene,caption_start,caption,position,count,fps):
     return relative*count/max(1,len(caption))
 
 
-def word_positions(root,segments,slides):
-    positions = {}
-    previous = -1
+def speech_groups(segments,slides):
+    for scene,items in groupby(segments,key=lambda item:item[0]):
+        script = slides[scene]["script"]
+        captions = []
+        cursor = 0
+        for _,caption in items:
+            start = script.index(caption,cursor)
+            end = start+len(caption)
+            if captions and ("\n" in script[cursor:start] or
+                             re.search(r'[。！？；.!?;][”’）)\]】"]*$',captions[-1][1]) or
+                             end-captions[0][0]>240):
+                yield scene,script[captions[0][0]:cursor],captions
+                captions = []
+            captions.append((start,caption))
+            cursor = end
+        if captions:
+            yield scene,script[captions[0][0]:cursor],captions
+
+
+def word_boundaries(metadata,text):
+    words = []
     cursor = 0
-    for index,(scene,caption) in enumerate(segments):
-        if scene!=previous:
-            cursor = 0
-            previous = scene
-        start = slides[scene]["script"].index(caption,cursor)
-        cursor = start+len(caption)
-        found = []
-        within = 0
-        for line in (root/f"voice-{index}.json").read_text(encoding="utf8").splitlines():
-            try:
-                word = json.loads(line)
-                text = word.get("text","")
-                offset = word.get("offset")
-                at = caption.find(text,within) if text else -1
-                if at>=0 and isinstance(offset,(int,float)):
-                    found.append((at,offset/10_000_000))
-                    within = at+len(text)
-            except (ValueError,AttributeError):
-                continue
-        positions[scene,start] = found
-    return positions
+    for line in metadata.read_text(encoding="utf8").splitlines():
+        try:
+            entry = json.loads(line)
+            word, offset = entry.get("text",""), entry.get("offset")
+            at = text.find(word,cursor) if word else -1
+            if at>=0 and isinstance(offset,(int,float)):
+                words.append((at,offset/10_000_000))
+                cursor = at+len(word)
+        except (ValueError,AttributeError):
+            continue
+    return words
+
+
+def write_narration(root,audio_path,groups,fps,opening):
+    positions = {}
+    timing = []
+    samples_per_frame = 24000//fps
+    with wave.open(str(audio_path),"wb") as audio:
+        audio.setparams((1,2,24000,0,"NONE","not compressed"))
+        audio.writeframes(bytes(opening*samples_per_frame*2))
+        for index,(scene,text,captions) in enumerate(groups):
+            words = word_boundaries(root/f"voice-{index}.json",text)
+            with wave.open(str(root/f"voice-{index}.wav"),"rb") as spoken:
+                samples = spoken.getnframes()
+                audio.writeframes(spoken.readframes(samples))
+            frames = max(12,len(captions),math.ceil(samples/samples_per_frame+.10*fps))
+            starts = [0]
+            origin = captions[0][0]
+            for start,caption in captions[1:]:
+                relative = start-origin
+                matched = next((seconds for at,seconds in words if relative<=at<relative+len(caption)),None)
+                estimate = relative*samples/(len(text)*samples_per_frame) if matched is None else matched*fps
+                starts.append(min(frames-len(captions)+len(starts),max(starts[-1]+1,round(estimate))))
+            for (start,caption),begin,end in zip(captions,starts,starts[1:]+[frames]):
+                relative = start-origin
+                positions[scene,start] = [(at-relative,max(0,seconds-begin/fps))
+                                          for at,seconds in words if relative<=at<relative+len(caption)]
+                timing.append(end-begin)
+            audio.writeframes(bytes((frames*samples_per_frame-samples)*2))
+    return timing,positions
 
 
 def diagram_schedule(data,segments,timing,fps):
@@ -1051,7 +1220,13 @@ def render_frame(background,data,scene,caption,phase,progress,problem,stage,focu
     show_visual = appearance.get("showVisual",True)
     composed = (item.get("plan") or {}).get("diagram")
     diagram = lesson_array(data,scene)
-    if composed:
+    if item.get("image"):
+        if show_visual:
+            block(d,(205,320,1510,139),visual,ink,50,center,focus,accent)
+        artwork = data.get("_artwork",{}).get(item["image"])
+        if artwork is not None and appearance.get("showIllustrations",True):
+            image.paste(artwork,(960-artwork.width//2,633-artwork.height//2),artwork)
+    elif composed:
         if show_visual:
             block(d,(205,325,1510,145),visual,ink,49,center,focus,accent)
         if stage and appearance.get("showIllustrations",True):
@@ -1209,6 +1384,32 @@ def lesson_warnings(data):
         scene = plan.get("diagram")
         direction = slide.get("direction","")
         visual = slide["visual"]
+        if data.get("_words") and not any(words for (page_index,_),words in data["_words"].items() if page_index==index):
+            warnings.append(f"第 {page} 页没有词级时间，已按字数估算，请检查同步。")
+        if data.get("canvas"):
+            layers=canvas_layers(data,index)
+            for i,l in enumerate(layers):
+                if l["field"]=="rect" or (l["field"]=="image" and not slide.get("image")):
+                    continue
+                if l["field"] not in ("logo","image","artwork") and l["color"].lower()==data.get("theme",{}).get("bg","").lower():
+                    warnings.append(f"第 {page} 页第 {i+1} 层与背景同色，请检查可读性。")
+                for other in layers[i+1:]:
+                    if other["field"]=="image" and not slide.get("image"):
+                        continue
+                    overlap=1
+                    for axis,size in (("x","w"),("y","h")):
+                        overlap*=max(0,min(l[axis]+l[size],other[axis]+other[size])-max(l[axis],other[axis]))
+                    if overlap>l["w"]*l["h"]*.5 and max(l["start"],other["start"])<min(l["end"],other["end"]):
+                        warnings.append(f"第 {page} 页第 {i+1} 层可能被遮挡。")
+                        break
+            fields={l["field"] for l in layers}
+            if slide.get("image") and "image" not in fields:
+                warnings.append(f"第 {page} 页有图片但版式没有图片框。")
+            if fields <= {"rect","image","logo","number"} and not slide.get("image"):
+                warnings.append(f"第 {page} 页没有正文内容，请检查字段绑定。")
+            for l in layers:
+                if l["field"].startswith("var:") and not canvas_content(slide,index,l):
+                    warnings.append(f"第 {page} 页缺少字段 {l['field'][4:]}。")
         if len(visual)>105 and slide.get("appearance",{}).get("showVisual",True):
             warnings.append(f"第 {page} 页展示文字较长，请检查字号。")
         if re.search(r"高亮一[行列]|逐[行列]累加|镜头推近|动画指令",visual):
@@ -1295,6 +1496,15 @@ async def synthesize(segments,root,voice,cache=None):
 
 
 def render(data, output):
+    global PROJECT_FONT
+    PROJECT_FONT = base64.b64decode(data["_font"]) if data.get("_font") else None
+    font.cache_clear()
+    data["_artwork"] = {}
+    artwork_ids = {l["asset"] for layers in (data.get("canvas") or {}).get("pages",{}).values() for l in layers if l["field"]=="artwork"}
+    for image_id,encoded in data.get("_images",{}).items():
+        with Image.open(BytesIO(base64.b64decode(encoded))) as source:
+            rgba=source.convert("RGBA")
+            data["_artwork"][image_id] = rgba if image_id in artwork_ids else ImageOps.contain(rgba,(1250,330))
     segments = [(index, caption) for index, slide in enumerate(data["slides"]) for caption in caption_chunks(slide["script"])]
     if "clip" in data:
         segments = [(index,caption) for index,caption in segments if index==data["clip"]]
@@ -1312,10 +1522,12 @@ def render(data, output):
     problem = planting_problem(data.get("source", ""))
     data["_animal_facts"] = animal_facts(data.get("source","")+" "+data.get("title",""))
     theme = data.get("theme",{})
-    background = background_for(data.get("style","board"),theme.get("bg","#ffffff"),theme.get("accent","#222222"))
+    background = Image.new("RGB",(W,H),theme["bg"]) if data.get("canvas") and theme else background_for(data.get("style","board"),theme.get("bg","#ffffff"),theme.get("accent","#222222"))
     def still(scene):
         slide = data["slides"][scene]
         captions = caption_chunks(slide["script"])
+        if data.get("canvas"):
+            return fixed_frame(data,scene,captions[-1])
         cues = (slide.get("plan") or {}).get("cues",[])
         focus = cues[-1]["focus"] if cues else ""
         stage = tree_stage(slide,captions[-1],len(captions)>1)
@@ -1349,28 +1561,19 @@ def render(data, output):
         root = Path(scratch)
         cache = Path(data["_cacheDir"]) if data.get("_cacheDir") else None
         engine_version = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-        report_progress("speech",0,len(segments))
+        font_signature = hashlib.sha256(PROJECT_FONT).hexdigest() if PROJECT_FONT else None
+        speech = list(speech_groups(segments,data["slides"]))
+        report_progress("speech",0,len(speech))
         try:
-            asyncio.run(synthesize(segments,root,data.get("voice","zh-CN-XiaoxiaoNeural"),cache))
+            asyncio.run(synthesize([(scene,text) for scene,text,_ in speech],root,data.get("voice","zh-CN-XiaoxiaoNeural"),cache))
         except Exception:
             # Do not print provider URLs or send the script to another service.
             print("Edge TTS unavailable",file=sys.stderr)
             raise SystemExit(42)
-        data["_words"] = word_positions(root,segments,data["slides"])
-        timing = []
         audio_path = root / "lesson.wav"
         fps = 30
-        with wave.open(str(audio_path), "wb") as audio:
-            audio.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
-            if not data.get("audioOnly"):
-                audio.writeframes(bytes(opening_frames(fps,data.get("introSeconds",.8))*(24000//fps)*2))
-            for index in range(len(segments)):
-                with wave.open(str(root / f"voice-{index}.wav"), "rb") as spoken:
-                    count = spoken.getnframes()
-                    duration_frames = max(18, math.ceil((count / spoken.getframerate() + .16) * fps))
-                    timing.append(duration_frames)
-                    audio.writeframes(spoken.readframes(count))
-                    audio.writeframes(b"\0" * (2 * (duration_frames * 800 - count)))
+        opening = 0 if data.get("audioOnly") else opening_frames(fps,data.get("introSeconds",.8))
+        timing,data["_words"] = write_narration(root,audio_path,speech,fps,opening)
         if data.get("audioOnly"):
             shutil.copyfile(audio_path,output)
             return
@@ -1398,7 +1601,7 @@ def render(data, output):
             for scene,items in groupby(zip(segments,timing),key=lambda pair:pair[0][0]):
                 scene_segments,scene_timing = zip(*items)
                 scene_frames = sum(scene_timing)
-                signature = [engine_version,data["title"],data.get("style"),data.get("theme"),
+                signature = [engine_version,data["title"],data.get("style"),data.get("theme"),data.get("motion"),data.get("canvas"),font_signature,
                              data.get("_animal_facts"),data["_arrays"][scene],scene,len(data["slides"]),
                              data["slides"][scene],scene_timing,[(offset,words) for (page,offset),words in data["_words"].items() if page==scene]]
                 cached = cache_file(cache,".mkv",signature)
@@ -1426,7 +1629,7 @@ def render(data, output):
         report_progress("check",0,1,reused=reused)
         verify_movie(output,total/fps,total)
         prune_render_cache(cache)
-        report_progress("check",1,1,reused=reused,quality={"checked":True,"warnings":lesson_warnings(data)})
+        report_progress("check",1,1,reused=reused,quality={"checked":True,"warnings":lesson_warnings(data),"duration":round(total/fps,2),"frames":total,"timedWords":sum(len(v) for v in data["_words"].values())})
 
 
 if __name__ == "__main__":

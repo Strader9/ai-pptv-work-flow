@@ -51,6 +51,22 @@
 <span class="hint" id="media-name">支持 mp4 / webm / mov，单个不超过 64MB；选好后会自动上传并填进上面的地址。</span>
 </div>
 </div>
+<fieldset id="production-settings" class="ruled">
+<legend>结构化投稿与画面</legend>
+<div class="fields">
+<label>视频列名<input name="column_video" value="视频" maxlength="24" required></label>
+<label>标题列名<input name="column_title" value="标题" maxlength="24" required></label>
+<label>画面文字列名<input name="column_visual" value="画面文字" maxlength="24" required></label>
+<label>旁白列名<input name="column_script" value="旁白" maxlength="24" required></label>
+<label>图片列名<input name="column_image" value="图片" maxlength="24" required></label>
+<label>默认版式<select name="layout"><option value="auto">自动</option><option value="text">正文</option><option value="steps">分步</option><option value="compare">左右对照</option><option value="formula">公式</option><option value="trees">植树线段图</option><option value="animals">鸡兔演示</option><option value="array">行列阵列</option></select></label>
+<label>画面动画<select name="motion"><option value="speech">跟随旁白</option><option value="static">静态画面</option></select></label>
+<label class="check"><input name="centered" type="checkbox"> 默认居中</label>
+<label class="check"><input name="image_required" type="checkbox"> Excel 投稿时每页需要图片</label>
+<label>附加字段<input name="variables" maxlength="150" placeholder="例如：地点，时间"></label>
+<label>画面文案规则<input name="visual_pattern" maxlength="128" placeholder="例如：{{地点}} · {{时间}}"></label>
+</div>
+</fieldset>
 <label>说明文件<textarea name="doc" rows="12" maxlength="20000" placeholder="写清画面构成、尺寸、素材来源、接口参数、制作流程，以及以后要换成视频时的做法。"></textarea></label>
 <div class="actions file-actions">
 <label class="file-label">选择说明文件<input id="doc-file" type="file" accept=".md,.markdown,.txt,.json,.yml,.yaml"></label>

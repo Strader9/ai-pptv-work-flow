@@ -3,7 +3,7 @@ import {readFile} from "node:fs/promises";
 import {randomBytes,randomUUID} from "node:crypto";
 import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from "node:url";
-import worker,{ensurePublicMember} from "../dist/server/index.js";
+import worker,{ensurePublicMember,runNextLesson} from "../dist/server/index.js";
 
 // 演示口令只从 .env.local 读取（该文件不入库），源码里不保留任何明文口令。
 try { process.loadEnvFile(fileURLToPath(new URL("../.env.local",import.meta.url))); } catch {}
@@ -316,6 +316,14 @@ const templatesPage = await request("/admin/templates","admin");
 assert.equal(templatesPage.status,200);
 assert.match(templatesPage.body,/说明文件/);
 assert.match(templatesPage.body,/视频模板/);
+const ownTemplate = await request("/api/templates/personal","member","POST",{
+  name:"观察记录",bg:"#ffffff",ink:"#102030",accent:"#cc7733",
+  production:{columns:{video:"项目名称"},layout:"text",motion:"static",imageRequired:true}
+});
+assert.equal(ownTemplate.status,200);
+assert.ok((await request("/api/templates","member")).body.some(item=>item.id===ownTemplate.body.id && item.personal));
+assert.ok(!(await request("/api/templates","colleague")).body.some(item=>item.id===ownTemplate.body.id));
+assert.equal((await request("/api/templates/personal/"+ownTemplate.body.id,"colleague","POST",ownTemplate.body)).status,404);
 const newUserPage = await request("/admin/users/new","admin");
 assert.equal(newUserPage.status,200);
 assert.match(newUserPage.body,/初始密码/);
@@ -345,7 +353,7 @@ assert.match(pipeline,/const bareTemplate =/);
 assert.match(pipeline,/templates\.find\(template => template\.id === id\)/);
 assert.match(pipeline,/content:\{workflowVersion:2,source,draft,slides,templateId,/);
 assert.equal(JSON.parse(await readFile(new URL("../.openai/hosting.json",import.meta.url),"utf8")).r2,"MEDIA");
-console.log("Verified independent accounts, legacy data, invitation, login lockout, admin account control, account creation and deletion, templates with spec files and video kind, template-free pipeline, admin subpages, remembered sessions, session logout, and API Key isolation.");
+console.log("Verified independent accounts, legacy data, invitation, login lockout, login fallback, admin account control, account creation and deletion, templates with spec files and video kind, template-free pipeline, admin subpages, remembered sessions, session logout, and API Key isolation.");
 
 const manuscript = "第一节介绍问题。\n\n第二节讲解解法。";
 assert.equal((await request("/api/draft",null,"POST",{source:manuscript})).status,401);
@@ -471,6 +479,20 @@ assert.equal(finalResult.body.slides[0].title,sections[0].title);
 assert.equal(finalResult.body.slides[0].plan.diagram.groups[0].columns,3);
 assert.equal(finalResult.body.slides[1].plan.layout,"formula");
 assert.equal(finalResult.body.slides[1].plan.diagram,undefined);
+const normalPlans = finalPages;
+finalPages = [
+  {...finalPages[0],page:1,layout:"compare",concept:"先展示并排的两组，再将左侧对象移入视线中心。",visualSuggestion:"比较两组"},
+  {...finalPages[1],page:2,layout:"auto"}
+];
+const creativePlan = await request("/api/lesson/plan-export","member","POST",{...finalScenes,creative:true});
+assert.equal(creativePlan.status,200);
+assert.deepEqual(creativePlan.body.fallbackPages,[2]);
+assert.match(creativePlan.body.slides[0].aiConcept,/并排/);
+assert.equal(creativePlan.body.slides[0].aiVisual,"比较两组");
+assert.equal(creativePlan.body.slides[0].script,sections[0].script);
+assert.equal(creativePlan.body.slides[0].plan.diagram.actions[0].effect,"move");
+assert.equal(creativePlan.body.slides[1].aiConcept,undefined);
+finalPages = normalPlans;
 finalPages = [null,{page:2,layout:"steps"}];
 const partialFinal = await planExport("member");
 assert.equal(partialFinal.status,200);
@@ -648,6 +670,109 @@ assert.equal(checkedVersion.body.modelReview.findings[0].page,1);
 assert.equal((await request(reviewPath,"member","POST",{})).status,200);
 assert.equal(reviewCalls,1);
 assert.ok((await request(archivePath,"member")).body[0].quality.modelReview);
+const queuePath = "/api/production/batch";
+const queueItem = queuePath+"/"+id;
+assert.equal((await request(queueItem,"colleague","PUT",{status:"queued"})).status,404);
+assert.equal((await request(queueItem,"member","PUT",{status:"queued"})).status,200);
+assert.equal((await request(queuePath,"member")).body[0].status,"queued");
+assert.deepEqual((await request(queuePath,"colleague")).body,[]);
+const batchRender = {...lesson,archive:{projectId:id,templateId:"grid",draft:lesson.slides,batch:true}};
+const batchVideo = await request("/api/render/lesson","member","POST",batchRender);
+assert.equal(batchVideo.status,200);
+assert.equal((await request("/api/render/lesson","member","POST",batchRender)).body.id,batchVideo.body.id);
+assert.equal((await request(queueItem,"member","PUT",{status:"done",videoId:batchVideo.body.id})).status,200);
+await request(queueItem,"member","PUT",{status:"failed",error:"迟到的失败回包"});
+assert.equal((await request(queuePath,"member")).body[0].status,"done");
+assert.equal((await request("/api/render/lesson","member","POST",{
+  ...batchRender,archive:{...batchRender.archive,requireCreative:true}
+})).status,400);
+env.LESSON_RENDER = async () => ({status:200,file:Buffer.from(fakeMp4)});
+const updatedBatchRender = await request("/api/render/lesson","member","POST",{
+  ...batchRender,slides:lesson.slides.map(page=>({...page,visual:"修改过的画面文字",aiConcept:"让关键文字在口播前可见"})),
+  archive:{...batchRender.archive,requireCreative:true}
+});
+assert.equal(updatedBatchRender.status,200);
+assert.notEqual(updatedBatchRender.body.id,batchVideo.body.id);
+const changedJob = randomUUID();
+assert.equal((await request(queueItem,"member","PUT",{status:"running",jobId:changedJob,restart:true})).status,200);
+await request(queueItem,"member","PUT",{status:"failed",jobId:randomUUID(),error:"迟到的失败回包"});
+assert.equal((await request(queuePath,"member")).body[0].jobId,changedJob);
+assert.equal((await request(queueItem,"member","PUT",{status:"done",jobId:changedJob,videoId:updatedBatchRender.body.id})).status,200);
+assert.equal((await request(queuePath,"member")).body[0].videoId,updatedBatchRender.body.id);
+assert.deepEqual((await request(queuePath,"colleague","DELETE",{ids:[id]})).body.removed,[]);
+assert.equal((await request(queuePath,"member","DELETE",{ids:[]})).status,400);
+assert.equal((await request(queuePath,"member","DELETE",{ids:[id,"invalid"]})).status,400);
+assert.equal((await request(queueItem,"member","PUT",{status:"running",jobId:changedJob,restart:true})).status,200);
+assert.deepEqual((await request(queuePath,"member","DELETE",{ids:[id]})).body.removed,[]);
+await request(queueItem,"member","PUT",{status:"failed",jobId:changedJob,error:"测试"});
+assert.deepEqual((await request(queuePath,"member","DELETE",{ids:[id,id,randomUUID()]})).body.removed,[id]);
+assert.deepEqual((await request(queuePath,"member")).body,[]);
+assert.equal((await request("/api/projects/"+id,"member")).status,404);
+assert.ok(!(await request("/api/projects","member")).body.some(item=>item.id===id));
+assert.equal((await request(archivePath,"member")).status,404);
+assert.equal((await fetchMedia(archived.body.url,"member")).status,404);
+assert.equal((await request(queueItem,"member","PUT",{status:"queued"})).status,404);
+const deletedPath = "/api/admin/projects/"+id;
+assert.equal((await request(deletedPath,"member")).status,403);
+const deletedRecord = (await request(deletedPath,"admin")).body;
+assert.ok(deletedRecord.deleted_at);
+assert.ok(deletedRecord.versions.some(version=>version.id===updatedBatchRender.body.id));
+assert.ok((await request("/api/admin/users/"+memberId,"admin")).body.projects.some(item=>item.id===id && item.deleted_at));
+const deletedVideoPath = deletedPath+"/versions/"+updatedBatchRender.body.id+"/video";
+assert.equal((await fetchMedia(deletedVideoPath,"member")).status,403);
+assert.equal((await fetchMedia(deletedVideoPath,"admin","bytes=0-3")).status,206);
+env.BACKGROUND_QUEUE=true;
+const queuedId=randomUUID();
+const queueContent={...lesson,templateId:"grid",draft:lesson.slides,slides:lesson.slides};
+const reviewFetch=env.DRAFT_FETCH;
+let queuePlans=0;
+env.DRAFT_FETCH=async(url,options)=>{
+  const input=JSON.parse(JSON.parse(options.body).messages[1].content);
+  if (input.quality) return reviewFetch(url,options);
+  queuePlans++;
+  return Response.json({choices:[{message:{content:JSON.stringify({pages:[{page:1,layout:"formula",concept:"按旁白逐步展示算式和结果",cues:[]}]})}}]});
+};
+await request("/api/projects/"+queuedId,"member","PUT",{title:"后台验收",revision:0,content:queueContent});
+await request(queuePath+"/"+queuedId,"member","PUT",{status:"queued"});
+const command=(action,account="member")=>request(queuePath,account,"POST",{ids:[queuedId],action});
+assert.equal((await command("render","colleague")).body.count,0);
+assert.equal((await command("render")).body.count,1);
+assert.equal((await command("render")).body.count,0);
+await command("pause");
+assert.equal((await command("withdraw")).body.withdrawn,1);
+assert.equal((await command("render")).body.count,1);
+await command("pause");
+assert.equal(await runNextLesson(env),false);
+await command("resume");
+env.LESSON_RENDER=async()=>({status:502});
+await runNextLesson(env);
+let queuedRow=(await request(queuePath,"member")).body[0];
+assert.equal(queuedRow.queue,"retry",JSON.stringify(queuedRow));
+db.prepare("UPDATE lesson_batch_items SET queue='active',due=0 WHERE project_id=?").run(queuedId);
+env.LESSON_RENDER=async()=>({status:200,file:Buffer.from(fakeMp4),quality:{checked:true,warnings:[]}});
+await Promise.all([runNextLesson(env),runNextLesson(env)]);
+queuedRow=(await request(queuePath,"member")).body[0];
+assert.equal(queuedRow.status,"done",JSON.stringify(queuedRow));
+assert.ok(queuedRow.report.modelReview);
+assert.equal(queuePlans,1);
+assert.equal((await request(queuePath,"member","POST",{ids:[queuedId],action:"recheck"})).body.checked,true);
+assert.equal((await request(queuePath,"colleague","POST",{ids:[queuedId],action:"recheck"})).status,409);
+const layer={field:"var:地点",x:60,y:60,w:600,h:120,start:0,end:100,color:"#173465",font:"bold",size:34,align:"left",enter:"rise",exit:"none"};
+const artwork={...layer,field:"artwork",asset:crypto.randomUUID(),text:"插图.jpg",fit:"cover",x:0,y:0,w:960,h:540};
+const canvas={pages:{body:[layer,artwork]}};
+const layoutTemplate={name:"固定布局",bg:"#ffffff",accent:"#5678ff",ink:"#123456",production:{variables:["地点"],canvas}};
+const fixed=await request("/api/templates/personal","member","POST",layoutTemplate);
+assert.equal(fixed.status,200);
+assert.deepEqual(JSON.parse(fixed.body.production).canvas.pages.body[1],artwork);
+for(const invalid of [{asset:""},{fit:"invalid"},{y:1}]){
+  const production={canvas:{pages:{body:[{...artwork,...invalid}]}}};
+  assert.equal((await request("/api/templates/personal","member","POST",{...layoutTemplate,production})).status,400);
+}
+assert.equal(JSON.parse(fixed.body.production).canvas.pages.body[0].field,"var:地点");
+assert.equal((await request("/api/templates/personal","member","POST",{...layoutTemplate,production:{variables:[],canvas}})).status,400);
+assert.equal((await request("/api/render/lesson","member","POST",{...lesson,canvas:{pages:{body:[{...layer,x:900}]}}})).status,400);
+assert.equal((await request("/api/projects/"+queuedId+"/versions","member")).body.length,1);
+console.log("Verified persistent queue, owner isolation, pause, retry, expired lease, quality report and deduplication.");
 const previewRequest = {...lesson,style:"garden",preview:0};
 env.LESSON_RENDER = async payload => {
   assert.deepEqual(payload,{...previewRequest,voice:defaultVoice});
@@ -689,11 +814,36 @@ const otherGuest = await request("/api/auth/login",null,"POST",{username:"user",
 useSession(otherGuest,"second-visitor");
 const firstVisitorProject = randomUUID();
 assert.equal((await request("/api/projects/"+firstVisitorProject,"public-member","PUT",{title:"访客项目",revision:0,content:{source:"稿件"}})).status,200);
-assert.deepEqual((await request("/api/projects","second-visitor")).body,[]);
-assert.equal((await request("/api/projects/"+firstVisitorProject,"second-visitor")).status,404);
+assert.ok((await request("/api/projects","second-visitor")).body.some(item=>item.id===firstVisitorProject));
+const sharedPath="/api/projects/"+firstVisitorProject;
+assert.equal((await request(sharedPath,"second-visitor")).status,200);
+const editShared={title:"共同编辑",revision:1,content:{source:"第二台设备"}};
+assert.equal((await request(sharedPath,"second-visitor","PUT",editShared)).body.revision,2);
+assert.equal((await request(sharedPath,"public-member","PUT",editShared)).status,409);
+assert.equal((await request(sharedPath,"member")).status,404);
+assert.equal((await request(queuePath+"/"+firstVisitorProject,"public-member","PUT",{status:"queued"})).status,200);
+assert.equal((await request(queuePath,"second-visitor")).body[0].id,firstVisitorProject);
+const sharedTemplate=await request("/api/templates/personal","public-member","POST",layoutTemplate);
+assert.ok((await request("/api/templates","second-visitor")).body.some(item=>item.id===sharedTemplate.body.id));
+const updateSharedTemplate={...layoutTemplate,version:sharedTemplate.body.version};
+const sharedTemplatePath="/api/templates/personal/"+sharedTemplate.body.id;
+assert.equal((await request(sharedTemplatePath,"second-visitor","POST",updateSharedTemplate)).status,200);
+assert.equal((await request(sharedTemplatePath,"public-member","POST",updateSharedTemplate)).status,409);
+const oldVisitorId=(await request("/api/me","public-member")).body.id;
+db.prepare("UPDATE projects SET owner_id=? WHERE id=?").run(oldVisitorId,firstVisitorProject);
+db.prepare("UPDATE lesson_batch_items SET owner_id=? WHERE project_id=?").run(oldVisitorId,firstVisitorProject);
+db.prepare("UPDATE personal_templates SET owner_id=? WHERE id=?").run(oldVisitorId,sharedTemplate.body.id);
+await ensurePublicMember(env);
+await ensurePublicMember(env);
+assert.equal((await request(queuePath,"second-visitor")).body[0].id,firstVisitorProject);
+assert.ok((await request("/api/templates","second-visitor")).body.some(item=>item.id===sharedTemplate.body.id));
 const returningVisitor = await request("/api/auth/login",null,"POST",{username:"user",password:guestPassword},{cookie:visitor.split(";")[0]});
 useSession(returningVisitor,"returning-visitor");
-assert.equal((await request("/api/projects/"+firstVisitorProject,"returning-visitor")).body.title,"访客项目");
+assert.equal((await request("/api/projects/"+firstVisitorProject,"returning-visitor")).body.title,"共同编辑");
+assert.deepEqual((await request(queuePath,"second-visitor","DELETE",{ids:[firstVisitorProject]})).body.removed,[firstVisitorProject]);
+assert.equal((await request(sharedPath,"public-member")).status,404);
+assert.equal((await request("/api/admin/projects/"+firstVisitorProject,"second-visitor")).status,403);
+assert.ok((await request("/api/admin/projects/"+firstVisitorProject,"admin")).body.deleted_at);
 
 env.LESSON_PUBLIC_DAILY_LIMIT = "1";
 env.LESSON_PUBLIC_CONCURRENCY = "1";
@@ -713,7 +863,7 @@ const publicUse = (await request("/api/lesson/model-usage","second-visitor")).bo
 assert.equal(publicUse.shared,true);
 assert.equal(publicUse.requests,1);
 assert.equal(publicUse.limit,1);
-console.log("Verified prefilled public login, browser workspace isolation, shared quotas, concurrency, and denied admin access.");
+console.log("Verified prefilled public login, shared user workspace, migration, conflict handling, deleted record isolation, shared quotas, concurrency, and denied admin access.");
 
 const globalPromptPath = "/api/admin/video-prompt";
 const readPromptPath = "/api/lesson/video-prompt";
@@ -738,3 +888,29 @@ assert.equal(lastPreference,projectPreference);
 assert.equal((await request("/api/lesson/plan-export","member","POST",{...finalScenes,videoPrompt:42})).status,400);
 assert.deepEqual((await request(globalPromptPath,"admin","PUT",{videoPrompt:""})).body,{videoPrompt:""});
 console.log("Verified global prompt permissions, project overrides, and forwarding to both scene planning routes.");
+
+// Use a stub provider. No user template or credential is sent to an external service.
+const templateApi="/api/production/template";
+env.LESSON_PRODUCTION=async (op,data)=>{
+  assert.equal(op,"read-template");
+  return new TextEncoder().encode(JSON.stringify(JSON.parse(new TextDecoder().decode(data))));
+};
+let analysisInput;
+env.DRAFT_FETCH=async (url,options)=>{
+  analysisInput=JSON.parse(options.body).messages[1].content;
+  const content=JSON.stringify({pages:[{name:"封面",bg:"#f9fcff",layers:[{field:"title",x:40,y:72,w:560,h:75,size:34}]}]});
+  return Response.json({choices:[{message:{content}}]});
+};
+const visualImport=await request(templateApi,"member","POST",{images:["YWJj"]});
+assert.equal(visualImport.status,200,JSON.stringify(visualImport.body));
+assert.equal(analysisInput[1].image_url.url,"data:image/jpeg;base64,YWJj");
+assert.equal(visualImport.body.canvas.pages.body[0].field,"title");
+assert.equal(visualImport.body.analyzed,true);
+assert.equal((await request(templateApi,"member","POST",{text:"文档结构"})).status,200);
+assert.equal(analysisInput,"文档结构");
+env.DRAFT_FETCH=async()=>Response.json({choices:[{message:{content:"invalid"}}]});
+assert.equal((await request(templateApi,"member","POST",{text:"异常返回"})).status,422);
+const nativeResult=await request(templateApi,"member","POST",{pages:[{layers:[{field:"visual",text:"说明"}]}],assets:[]});
+assert.equal(nativeResult.body.analyzed,false);
+assert.equal(nativeResult.body.canvas.pages.body[0].text,"说明");
+console.log("Verified visual, text and presentation import, field mapping and provider fallback.");

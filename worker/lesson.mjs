@@ -37,7 +37,8 @@ async function versionStore(db) {
 }
 
 async function ownedProject(db,id,user) {
-  const project = idPattern.test(id) && await db.prepare("SELECT id FROM projects WHERE id=? AND owner_id=?").bind(id,user.id).first();
+  await projectStore(db);
+  const project = idPattern.test(id) && await db.prepare("SELECT id FROM projects WHERE id=? AND owner_id=? AND deleted_at IS NULL").bind(id,user.id).first();
   if (!project) throw new HttpError(404,"项目不存在。");
 }
 
@@ -89,7 +90,8 @@ async function reviewLessonVersion(request,env,user,projectId,versionId) {
 
 async function exportLesson(request,env,user) {
   sameOrigin(request);
-  const {title,source,slides,audioOnly,theme,style,preview,clip,thumbnails,introSeconds,archive,job} = await readJson(request);
+  const {title,source,slides,audioOnly,theme,style,preview,clip,thumbnails,introSeconds,archive,job,fontId,motion,cacheProject,canvas:rawCanvas} = await readJson(request);
+  const canvas = checkedCanvas(rawCanvas);
   if (typeof title !== "string" || !title.trim() || title.length > 100 ||
       typeof source !== "string" || !Array.isArray(slides) || !slides.length ||
       slides.some(slide => !slide || ["title","visual","script"].some(field => typeof slide[field] !== "string" || !slide[field].trim()))) {
@@ -115,20 +117,40 @@ async function exportLesson(request,env,user) {
   }
   if (introSeconds!==undefined && !validIntro(introSeconds)) throw new HttpError(400,"开场时长应为 0.1 至 8 秒。");
   const pages = slides.map(slide => ({...lessonText(slide),centered:slide.centered === true,
+    ...lessonAssetField(slide),...boundVariables(slide),
     ...(slide.plan && {plan:checkedPlan(slide.plan,slide,400)}),
     ...(slide.appearance && {appearance:checkedAppearance(slide.appearance,400)})}));
   if (audioOnly === true && (preview !== undefined || slides.length !== 1)) throw new HttpError(400,"每次只能试听一页。");
+  if (motion!==undefined && !["speech","static"].includes(motion)) throw new HttpError(400,"动画模式无效。");
+  if (cacheProject && !archive) await ownedProject(env.DB,cacheProject,user);
   if (job!==undefined && (typeof job!=="string" || !idPattern.test(job))) throw new HttpError(400,"渲染任务编号无效。");
+  const {voice} = await globalVoice(env);
+  let batchVersionId;
   if (archive) {
     if (preview!==undefined || audioOnly || typeof archive.projectId!=="string" ||
       typeof archive.templateId!=="string" || !Array.isArray(archive.draft)) {
       throw new HttpError(400,"缺少要保存的项目或文稿。");
     }
     await ownedProject(env.DB,archive.projectId,user);
+    if (archive.requireCreative===true && slides.some(slide=>typeof slide.aiConcept!=="string" || !slide.aiConcept.trim())) {
+      throw new HttpError(400,"部分画面未完成，请重试生成。");
+    }
     mediaBucket(env);
     await versionStore(env.DB);
+    if (archive.batch===true) {
+      batchVersionId = await batchArchiveId(user,archive.projectId,[
+        title.trim(),source,pages,voice,style,theme,introSeconds ?? .8,fontId ?? null,motion ?? "speech",canvas
+      ]);
+      const version = await env.DB.prepare("SELECT snapshot FROM lesson_versions WHERE id=? AND project_id=?")
+        .bind(batchVersionId,archive.projectId).first();
+      if (version) return json({
+        id:batchVersionId,url:"/api/projects/"+archive.projectId+"/versions/"+batchVersionId+"/video",
+        quality:JSON.parse(version.snapshot).quality
+      });
+    }
   }
-  const {voice} = await globalVoice(env);
+  const selected = thumbnails ?? (preview!==undefined || clip!==undefined ? [preview ?? clip] : pages.map((_,index)=>index));
+  const productionAssets = audioOnly ? {} : await renderProductionAssets(env,user,pages,fontId,selected,canvas);
   let result;
   try {
     result = await env.LESSON_RENDER({
@@ -139,8 +161,10 @@ async function exportLesson(request,env,user) {
       ...(thumbnails !== undefined && {thumbnails}),
       ...(lessonStyles.includes(style) ? {style} : theme ? {style:"classic"} : {}),
       ...(theme && {theme:{bg:theme.bg,ink:theme.ink,accent:theme.accent}}),
+      ...(motion && {motion}),
+      ...(canvas && {canvas}),...productionAssets,
       title:title.trim(),source,voice,slides:pages
-    },{signal:request.signal,owner:user.id,job,projectId:archive?.projectId});
+    },{signal:request.signal,owner:user.id,job:job || batchVersionId,projectId:archive?.projectId ?? cacheProject});
   } catch {
     throw new HttpError(500,"渲染失败，请检查 FFmpeg 和 Python 渲染环境。");
   }
@@ -150,12 +174,14 @@ async function exportLesson(request,env,user) {
   if (result.status===409) throw new HttpError(409,"该渲染任务已提交。");
   if (result.status===429) throw new HttpError(429,"渲染队列已满，请稍后重试。");
   if (archive) {
-    const id = crypto.randomUUID();
+    const id = batchVersionId || crypto.randomUUID();
     const key = "lesson/" + id + ".mp4";
-    const snapshot = {slides:pages,source,templateId:archive.templateId,draft:archive.draft,introSeconds:introSeconds ?? .8,quality:result.quality};
+    const snapshot = {slides:pages.map((page,index)=>({...page,...lessonCreativeFields(slides[index])})),
+      ...(canvas && {canvas,theme}),source,templateId:archive.templateId,draft:archive.draft,introSeconds:introSeconds ?? .8,
+      ...(fontId && {fontId}),...(motion && {motion}),quality:result.quality};
     await env.MEDIA.put(key,result.file,{httpMetadata:{contentType:"video/mp4"}});
     try {
-      await env.DB.prepare("INSERT INTO lesson_versions (id,project_id,snapshot) VALUES (?,?,?)")
+      await env.DB.prepare(`INSERT INTO lesson_versions (id,project_id,snapshot) VALUES (?,?,?)${batchVersionId ? " ON CONFLICT(id) DO NOTHING" : ""}`)
         .bind(id,archive.projectId,JSON.stringify(snapshot)).run();
     } catch (error) {
       await env.MEDIA.delete(key).catch(() => {});
@@ -166,6 +192,12 @@ async function exportLesson(request,env,user) {
   return new Response(result.file,{headers:{...noCache,"Content-Type":audioOnly === true ? "audio/wav" : preview === undefined && thumbnails===undefined ? "video/mp4" : "image/png"}});
 }
 const lessonStyles = ["garden","grid","board","editorial","classic","bare"];
+function lessonCreativeFields(slide) {
+  return {
+    ...(typeof slide.aiConcept==="string" && {aiConcept:slide.aiConcept.trim().slice(0,220)}),
+    ...(typeof slide.aiVisual==="string" && {aiVisual:slide.aiVisual.trim().slice(0,128)})
+  };
+}
 const lessonText = ({title,visual,script,direction}) => ({
   title,visual,script,
   ...(typeof direction==="string" && direction.trim() && {direction:direction.trim().slice(0,1200)})
@@ -282,7 +314,7 @@ function checkedPlan(page,slide,status,repair = false) {
     ...((assets.length || Array.isArray(page?.assets) && (!repair || !page.assets.length)) && {assets})};
 }
 
-function modelSceneResult(response,slides) {
+function modelSceneResult(response,slides,creative=false) {
   const content = response.choices?.[0]?.message?.content;
   let result;
   if (typeof content==="string") {
@@ -299,24 +331,32 @@ function modelSceneResult(response,slides) {
     }
   }
   const fallbackPages = [];
+  const concepts = [];
   const pages = slides.map((slide,index) => {
     const entry = numbered ? byPage.get(index+1) : entries.length===slides.length ? entries[index] : null;
     const plan = checkedPlan(entry?.plan ?? entry,slide,502,true);
-    if (plan) return plan;
+    const concept = typeof entry?.concept==="string" ? entry.concept.trim().slice(0,220) : "";
+    const visual = typeof entry?.visualSuggestion==="string" ? entry.visualSuggestion.trim().slice(0,128) : "";
+    if (plan && (!creative || (concept && (plan.layout!=="auto" || plan.cues.length || plan.diagram || plan.assets?.length)))) {
+      concepts[index] = {concept,visual};
+      return plan;
+    }
     fallbackPages.push(index+1);
     return {layout:"auto",cues:[]};
   });
-  return {style:result?.style,reason:result?.reason,pages,fallbackPages};
+  return {style:result?.style,reason:result?.reason,pages,fallbackPages,concepts};
 }
 
-async function requestScenePlan(request,env,user,modelId,prompt,input,slides) {
+async function requestScenePlan(request,env,user,modelId,prompt,input,slides,creative=false) {
   const timeout = AbortSignal.timeout(30_000);
   const options = {signal:request.signal,timeout,allowInvalidResponse:true};
-  const makePlan = async instructions => modelSceneResult(await askTextModel(env,user,modelId,instructions,input,options),slides);
+  const makePlan = async instructions => modelSceneResult(await askTextModel(env,user,modelId,instructions,input,options),slides,creative);
   const result = await makePlan(prompt);
   if (result.fallbackPages.length!==slides.length) return result;
   try {
-    const retry = await makePlan(prompt + "\n请直接返回完整 JSON 对象。每页至少输出 page、layout 和 cues。无法确定的页使用 auto 和空 cues。");
+    const retry = await makePlan(prompt + (creative
+      ? "\n请直接返回完整 JSON 对象。每页给出具体画面构思、确定的版式和可以执行的视觉表现。"
+      : "\n请直接返回完整 JSON 对象。每页至少输出 page、layout 和 cues。无法确定的页使用 auto 和空 cues。"));
     return {...retry,style:retry.style ?? result.style,reason:retry.reason ?? result.reason};
   } catch (error) {
     if (!(error instanceof HttpError) || ![429,502,504].includes(error.status)) throw error;
@@ -366,10 +406,17 @@ const finalPlanningPrompt = [
   "本次模板已确认。标题、画面文案、口播、对齐及 appearance 都是只读。source 是初始原稿，只作参考。若与审定 slides 冲突，以 slides 为准。",
   "逐页把数量、位置、排列、分组、移动和强调要求转换成可执行的图示。沿用已确认的分镜字段，只补充能执行的图示和时点。对不适用的图示字段留空。"
 ].join("\n");
+const creativePlanningPrompt = [
+  sceneInstructions,
+  "你是视频编导。为每页设计一个可执行的镜头方案，让观众看到概念、关系或变化。阅读整条视频的上下文，使相邻页面推进讲解，避免重复堆文字。",
+  "先根据口播判断这一页的视觉目标。用对照、步骤、图示动作、对象或重点呈现这个目标。布局必须具体。如果内容需要数量、空间关系或多个状态，优先用 diagram。传入 hasImage:true 时，该页有实拍配图，围绕它安排画面文字和旁白强调。",
+  "把强调和动作绑定到真实口播片段。模型只提出可执行画面，不改写旁白和用户提供的事实。concept 是提供给制作人员看的可核对镜头构思，具体说明先看什么、什么时点发生变化。",
+  '只返回 JSON。示例结构 {"pages":[{"page":1,"concept":"先并列呈现两种情形，讲到差异时高亮变化","layout":"compare","cues":[],"visualSuggestion":"两种情形的变化"}]}。visualSuggestion 是可选的精简画面文案。页数和顺序与输入相同。'
+].join("\n");
 
 async function planLessonForExport(request,user,env) {
   sameOrigin(request);
-  const {source,title,slides,style,modelId,videoPrompt} = await readJson(request);
+  const {source,title,slides,style,modelId,videoPrompt,creative} = await readJson(request);
   const preference = checkedVideoPrompt(videoPrompt) || await globalVideoPrompt(env);
   if (typeof source!=="string" || typeof title!=="string" || typeof style!=="string" ||
       !Array.isArray(slides) || !slides.length || slides.some(slide => !slide ||
@@ -381,8 +428,9 @@ async function planLessonForExport(request,user,env) {
     ...(slide.appearance && {appearance:checkedAppearance(slide.appearance,400)}),
     ...(slide.plan && {plan:checkedPlan(slide.plan,slide,400)})
   }));
-  const input = JSON.stringify({source,title,style,styles:[style],slides:pages,...(preference && {videoPrompt:preference})});
-  const result = await requestScenePlan(request,env,user,modelId,finalPlanningPrompt,input,pages);
+  const input = JSON.stringify({source,title,style,styles:[style],slides:pages.map((page,index)=>
+    creative===true && slides[index].image ? {...page,hasImage:true} : page),...(preference && {videoPrompt:preference})});
+  const result = await requestScenePlan(request,env,user,modelId,creative===true ? creativePlanningPrompt : finalPlanningPrompt,input,pages,creative===true);
   return json({slides:pages.map((slide,index) => {
     const planned = result.pages[index];
     const approved = slide.plan || {};
@@ -391,7 +439,8 @@ async function planLessonForExport(request,user,env) {
     if (!approved.cues?.length) plan.cues = planned.cues;
     if (approved.manualLayout && !approved.diagram) delete plan.diagram;
     if (approved.manualLayout && approved.layout!=="array" && !approved.array) delete plan.array;
-    return {...slide,plan};
+    const idea = creative===true && result.concepts[index];
+    return {...slide,...lessonAssetField(slides[index]),plan,...(idea && {aiConcept:idea.concept,aiVisual:idea.visual})};
   }),videoPrompt:preference,...(result.fallbackPages.length && {fallbackPages:result.fallbackPages})});
 }
 
@@ -489,7 +538,7 @@ async function reviseLesson(request,user,env) {
     const explanation = typeof result.explanation==="string" ? result.explanation.slice(0,160) : "";
     throw new HttpError(422,explanation || "没有可应用的修改，请写明页码和需要调整的内容。");
   }
-  return json({slides:pages,style:newStyle,introSeconds:intro,changed,
+  return json({slides:pages.map((page,index)=>({...page,...lessonAssetField(slides[index]),...lessonCreativeFields(slides[index])})),style:newStyle,introSeconds:intro,changed,
     summary:typeof result.summary==="string" ? result.summary.slice(0,180) : ""});
 }
 

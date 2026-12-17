@@ -10,6 +10,7 @@ const editorTitle = $("editor-title");
 const mediaRow = $("media-row");
 const mediaHint = $("media-name");
 const userName = $("doc-name");
+const columnLabels = {video:"视频",title:"标题",visual:"画面文字",script:"旁白",image:"图片"};
 let items = [];
 let editingId = null;
 
@@ -95,6 +96,7 @@ async function load() {
 function applyKind() {
   const kind = form.elements.kind.value;
   mediaRow.hidden = kind !== "video";
+  $("production-settings").hidden = kind === "video";
 }
 
 function resetEditor() {
@@ -122,6 +124,14 @@ function startEdit(item) {
   form.elements.media.value = item.media || "";
   form.elements.doc.value = item.doc || "";
   form.elements.doc_name.value = item.doc_name || "";
+  const production = JSON.parse(item.production || "{}");
+  for (const [key,label] of Object.entries(columnLabels)) form.elements["column_"+key].value = production.columns?.[key] || label;
+  form.elements.layout.value = production.layout || "auto";
+  form.elements.motion.value = production.motion || "speech";
+  form.elements.centered.checked = !!production.centered;
+  form.elements.image_required.checked = !!production.imageRequired;
+  form.elements.variables.value = (production.variables || []).join("，");
+  form.elements.visual_pattern.value = production.visualPattern || "";
   userName.textContent = item.doc_name ? "已载入 " + item.doc_name : "还没有选择文件，也可以直接在文本框里写。";
   $("doc-file").value = "";
   $("media-file").value = "";
@@ -189,7 +199,13 @@ form.onsubmit = async event => {
     accent:form.elements.accent.value,
     media:form.elements.media.value.trim(),
     doc:form.elements.doc.value,
-    doc_name:form.elements.doc_name.value.trim()
+    doc_name:form.elements.doc_name.value.trim(),
+    production:{
+      columns:Object.fromEntries(Object.keys(columnLabels).map(key=>[key,form.elements["column_"+key].value])),
+      layout:form.elements.layout.value,motion:form.elements.motion.value,
+      centered:form.elements.centered.checked,imageRequired:form.elements.image_required.checked,
+      variables:form.elements.variables.value,visualPattern:form.elements.visual_pattern.value
+    }
   };
   try {
     if (editingId) {

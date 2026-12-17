@@ -2,13 +2,13 @@ import http from "node:http";
 import {Readable} from "node:stream";
 import {pipeline} from "node:stream/promises";
 import {spawn} from "node:child_process";
-import {mkdir,readFile,rm,stat,writeFile} from "node:fs/promises";
-import {randomBytes,randomUUID} from "node:crypto";
+import {mkdir,readdir,readFile,rm,stat,writeFile} from "node:fs/promises";
+import {createHash,randomBytes,randomUUID} from "node:crypto";
 import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from "node:url";
 import {dirname,join} from "node:path";
-import worker,{ensurePublicMember} from "../dist/server/index.js";
-import {lessonRenderer} from "./lesson-engine.mjs";
+import worker,{ensurePublicMember,runNextLesson} from "../dist/server/index.js";
+import {lessonRenderer,lessonProduction} from "./lesson-engine.mjs";
 
 // 本地演示口令只从 .env.local 读取（该文件不入库），源码里不保留任何明文口令。
 try { process.loadEnvFile(fileURLToPath(new URL("../.env.local",import.meta.url))); } catch {}
@@ -64,13 +64,32 @@ function statement(sql) {
 const mediaRoot = process.env.LESSON_PREVIEW_DATA_DIR ? join(dataPath,"media") : fileURLToPath(new URL("../.media/",import.meta.url));
 const mediaTypes = {mp4:"video/mp4",m4v:"video/x-m4v",webm:"video/webm",mov:"video/quicktime"};
 const mediaFile = key => {
-  if (!/^[a-z0-9]+\/[a-z0-9-]+\.[a-z0-9]+$/i.test(key)) throw new Error("非法的媒体路径：" + key);
+  if (!/^(?:production\/[a-f0-9]{64}\/[a-f0-9-]{36}\.(?:png|font)|[a-z0-9]+\/[a-z0-9-]+\.[a-z0-9]+)$/i.test(key)) throw new Error("非法的媒体路径：" + key);
   return join(mediaRoot,key);
 };
 // 线上是 R2 bucket（env.MEDIA），本地用 .media/ 目录做同形状的替身：put / head / get / delete。
 function mediaStore() {
+  // Existing visitor assets stay in place. Only the public workspace resolves their old paths.
+  const legacy = new Map();
+  const folder = id=>"production/"+createHash("sha256").update(id).digest("hex")+"/";
+  const resolveFile = key=>mediaFile(legacy.get(key) || key);
   const typeOf = key => mediaTypes[key.split(".").pop().toLowerCase()] || "application/octet-stream";
   return {
+    async indexVisitors(sharedId,visitors) {
+      const shared=folder(sharedId);
+      const folders=new Set(visitors.map(v=>folder(v.user_id)));
+      const list=async path=>readdir(path,{withFileTypes:true}).catch(error=>{
+        if(error.code==="ENOENT")return [];
+        throw error;
+      });
+      for(const entry of await list(join(mediaRoot,"production"))){
+        const prefix="production/"+entry.name+"/";
+        if(!entry.isDirectory() || !folders.has(prefix))continue;
+        for(const file of await list(join(mediaRoot,prefix))){
+          if(file.isFile() && /^[a-f0-9-]{36}\.(?:png|font)$/i.test(file.name))legacy.set(shared+file.name,prefix+file.name);
+        }
+      }
+    },
     async put(key,data,options = {}) {
       const file = mediaFile(key);
       await mkdir(dirname(file),{recursive:true});
@@ -79,11 +98,11 @@ function mediaStore() {
       return {size:buffer.byteLength,httpMetadata:{contentType:options.httpMetadata?.contentType || typeOf(key)}};
     },
     async head(key) {
-      const info = await stat(mediaFile(key)).catch(() => null);
+      const info = await stat(resolveFile(key)).catch(() => null);
       return info ? {size:info.size,httpMetadata:{contentType:typeOf(key)}} : null;
     },
     async get(key,options) {
-      const buffer = await readFile(mediaFile(key)).catch(() => null);
+      const buffer = await readFile(resolveFile(key)).catch(() => null);
       if (!buffer) return null;
       const offset = options?.range?.offset ?? 0;
       const length = Math.min(options?.range?.length ?? buffer.length,buffer.length - offset);
@@ -97,6 +116,7 @@ function mediaStore() {
   };
 }
 const env = {
+  BACKGROUND_QUEUE:true,
   DB:{prepare:statement,batch:async statements => {
     db.exec("BEGIN");
     try { const results = statements.map(item => item.execute()); db.exec("COMMIT"); return results; }
@@ -104,6 +124,7 @@ const env = {
   }},
   MEDIA:mediaStore(),
   LESSON_RENDER:lessonRenderer(join(dataPath,"render-cache")),
+  LESSON_PRODUCTION:lessonProduction,
   LESSON_DAILY_MODEL_LIMIT:process.env.LESSON_DAILY_MODEL_LIMIT,
   LESSON_PUBLIC_LOGIN_PASSWORD:process.env.LESSON_PUBLIC_LOGIN_PASSWORD,
   LESSON_PUBLIC_DAILY_LIMIT:process.env.LESSON_PUBLIC_DAILY_LIMIT,
@@ -200,6 +221,13 @@ http.createServer(async (request,response) => {
   if (process.argv.includes("--open")) openBrowser();
   process.exit(publicURL ? 1 : 0);
 }).listen(port,"127.0.0.1",() => {
+  async function pump() {
+    let busy = false;
+    try { busy = await runNextLesson(env); }
+    catch(error) { console.error("后台任务异常",error.message); }
+    setTimeout(pump,busy?100:1600).unref();
+  }
+  pump();
   console.log("preview ready at " + localLogin);
   if (process.argv.includes("--open")) openBrowser();
 });

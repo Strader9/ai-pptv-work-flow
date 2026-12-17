@@ -5,47 +5,53 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AI 知识视频工作台</title>
 <link rel="stylesheet" href="/css/style.css">
+<script src="/js/layout.js" defer></script>
+<script src="/js/production.js" defer></script>
 <script src="/js/app.js" defer></script>
 </head>
-<body>
-<header class="bar"><div class="brand"><span class="logo" aria-hidden="true">▶</span> 知识视频工作台</div>
+<body class="studio">
+<header class="bar"><div class="brand"><span class="logo" aria-hidden="true"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l13 8-13 8z"/></svg></span>知识视频工作台</div>
+<div class="workbench-tools" id="workbench-tools" aria-label="工作台工具">
+<button id="studio-home" aria-current="page"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v14H3z M8 21h8 M10 8l5 3-5 3z"/></svg>视频制作</button>
+<button id="shared-work" hidden>生成记录</button>
+<button id="open-batch" disabled><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h7v7H3z M14 4h7v7h-7z M3 15h7v6H3z M14 15h7v6h-7z"/></svg><span id="batch-nav-title">批量任务</span></button>
+<button id="open-models" disabled><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l9 5v10l-9 5-9-5V7z M3 7l9 5 9-5 M12 12v10"/></svg>AI 模型</button></div>
 <div class="header-tools"><a id="admin-link" href="/admin" hidden>管理端</a>
 <a class="header-account" href="/login" title="查看当前账号">{{ACCOUNT_NAME}}</a>
 {{LOGOUT_FORM}}</div></header>
 <main>
 <div class="admin-auth-alert" id="user-auth-alert" role="status" hidden><p>登录已经失效，请重新登录。</p><a href="/login" target="_top">前往登录</a></div>
-<section class="panel workbench-tools" id="workbench-tools" aria-label="工作台工具">
-  <button id="open-models" class="primary" disabled>配置出稿模型</button>
-  <button id="new-workbench-video" disabled>新建视频</button>
-</section>
+<div id="editor-view">
+
 <section class="project-bar panel" aria-label="项目" hidden>
-  <label>当前项目<select id="project-list"><option value="">新建项目</option></select></label>
-  <label>项目名称<input id="project-title" maxlength="100" placeholder="未命名项目"></label>
-  <button id="save-project" class="primary" disabled>保存项目</button>
-  <p id="save-status" class="hint" role="status">正在连接服务器…</p>
+  <label class="project-choice"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6h8l2 2h10v12H2z"/></svg><select aria-label="切换项目" id="project-list"><option value="">新建项目</option></select></label>
+  <label><input aria-label="项目名称" id="project-title" maxlength="100" placeholder="未命名项目"></label>
+  <button id="save-project" disabled>保存</button>
 </section>
-<nav id="steps" aria-label="制作进度"></nav>
+<div class="workflow-row"><nav id="steps" aria-label="制作进度"></nav><button id="new-workbench-video" disabled><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14 M5 12h14"/></svg>新建视频</button></div>
+<p id="save-status" class="hint" role="status">正在连接服务器…</p>
 <section id="screen" aria-labelledby="heading"></section>
-</main>
-<dialog id="models" aria-labelledby="model-heading">
+</div>
+<section class="panel tool-page" hidden id="models" aria-labelledby="model-heading">
 <form id="model-form">
-<div class="split"><h2 id="model-heading">出稿模型设置</h2><button type="button" id="close-models" class="quiet" aria-label="关闭">✕</button></div>
-<p class="muted">为出稿、分镜和视频修改配置文字模型。API Key 加密保存。</p>
+<div class="split"><h2 id="model-heading">AI 模型设置</h2><button type="button" id="close-models" class="quiet">返回工作台</button></div>
+<p class="muted">AI 模型用于撰写稿件、设计分镜和修改视频。API Key 加密保存。</p>
 <label>已有配置<select id="saved-models"></select></label>
 <label id="preset-row">新建预设<select id="model-preset"><option value="">自定义</option><option value="deepseek-v4.1-flash">DeepSeek Flash</option><option value="deepseek-v4-pro">DeepSeek Pro</option></select></label>
 <div class="fields">
-<label>显示名称<input name="name" required placeholder="例如 DeepSeek 出稿"></label>
+<label>显示名称<input name="name" required placeholder="例如 DeepSeek"></label>
 <label>模型 ID / 版本<input name="model" required placeholder="deepseek-v4.1-flash"></label>
 <label class="wide">提交地址<input name="endpoint" type="url" required placeholder="https://api.example.com/v1/chat/completions"></label>
 <label>鉴权方式<select name="auth"><option>Bearer Token</option><option>自定义请求头</option><option>无鉴权</option></select></label>
 <label class="wide" id="header-field" hidden>鉴权请求头名称<input name="authHeader" placeholder="例如 X-API-Key" spellcheck="false"></label>
 <label class="wide" id="key-field">API Key<input id="api-key" type="password" placeholder="输入 API Key" autocomplete="new-password" spellcheck="false"><span class="hint" id="key-hint"></span></label>
 <label class="wide check" id="clear-key-field" hidden><input id="clear-key" type="checkbox">移除已保存的 API Key</label>
-<p class="wide hint">出稿使用兼容 Chat Completions 的 JSON 接口。</p>
+<p class="wide hint">AI 模型使用兼容 Chat Completions 的 JSON 接口。</p>
 </div>
 <p id="config-status" role="status" class="hint"></p>
 <div class="actions"><button id="test-model" type="button">检查配置</button><button class="primary" id="save-model">保存配置</button></div>
 </form>
-</dialog>
+</section>
+</main>
 </body>
 </html>

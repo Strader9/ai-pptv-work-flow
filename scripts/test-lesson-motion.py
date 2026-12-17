@@ -1,12 +1,68 @@
 """Smoke tests for the renderer. No speech engine or external API needed."""
 from pathlib import Path
 from runpy import run_path
+from tempfile import TemporaryDirectory
 import unittest
+import wave
 
 renderer = run_path(str(Path(__file__).with_name("render-lesson.py")))
 
 
 class MotionTests(unittest.TestCase):
+    def test_fixed_canvas_binding_and_timing(self):
+        layer=dict(field="visual",x=80,y=80,w=600,h=100,size=32,color="#203040",font="bold",
+                   align="left",start=0,end=100,enter="none",exit="none")
+        slide={"visual":"影子变短","title":"光影","script":"观察影子","variables":{"地点":"操场"},
+               "plan":{"cues":[{"at":"影子","focus":"影子"}]}}
+        data={"slides":[slide],"canvas":{"pages":{"body":[layer]}},"theme":{"bg":"#ffffff","accent":"#ff0000"},
+              "_words":{(0,0):[(0,0),(2,.5)]}}
+        self.assertEqual(renderer["canvas_content"](slide,0,dict(field="var:地点")),"操场")
+        frames=list(renderer["canvas_frames"](data,[(0,"观察影子")],[10],10))
+        self.assertEqual(frames[0].tobytes(),frames[4].tobytes())
+        self.assertNotEqual(frames[4].tobytes(),frames[5].tobytes())
+        self.assertEqual(frames[4].crop((0,880,1920,1080)).tobytes(),frames[5].crop((0,880,1920,1080)).tobytes())
+        data["canvas"]["pages"]["cover"]=[dict(layer,x=20)]
+        self.assertEqual(renderer["canvas_layers"](data,0)[0]["x"],20)
+        data["canvas"]["pages"]["1"]=[dict(layer,x=30)]
+        self.assertEqual(renderer["canvas_layers"](data,0)[0]["x"],30)
+
+    def test_narration_stays_continuous_across_subtitles(self):
+        script = "看看我们头顶上这片不断变化的云层，准备好以后再一起观察远处有没有新的云出现。\n接下来记录发现。"
+        chunks = renderer["caption_chunks"](script)
+        self.assertGreaterEqual(len(chunks),3)
+        groups = list(renderer["speech_groups"]([(0,line) for line in chunks],[{"script":script}]))
+        self.assertEqual([text for _,text,_ in groups],script.splitlines())
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for index in range(2):
+                with wave.open(str(root/f"voice-{index}.wav"),"wb") as output:
+                    output.setparams((1,2,24000,0,"NONE","not compressed"))
+                    output.writeframes(b"\x01\x00"*24000)
+                (root/f"voice-{index}.json").write_text("",encoding="utf8")
+            output = root/"combined.wav"
+            timing,_ = renderer["write_narration"](root,output,groups,30,0)
+            with wave.open(str(output),"rb") as audio:
+                self.assertEqual(audio.getnframes(),sum(timing)*800)
+                self.assertEqual(audio.readframes(24000),b"\x01\x00"*24000)
+
+    def test_caption_boundaries_keep_quotes_and_decimals(self):
+        text = '水的温度是20.5度。她说：“准备好了吗？”\n现在开始！'
+        self.assertEqual(renderer["caption_chunks"](text),
+                         ["水的温度是20.5度。", "她说：“准备好了吗？”", "现在开始！"])
+
+    def test_caption_appears_without_transition_or_progress_marker(self):
+        captions = ["看看天空。", "云慢慢飘开了。"]
+        data = dict(style="grid", title="观察", introSeconds=0, slides=[
+            dict(title="天空", visual="云层变化", script="".join(captions))
+        ])
+        bg = renderer["background_for"]("grid", "#ffffff", "#223344")
+        frames = list(renderer["movie_frames"](data,bg,[(0,c) for c in captions],
+                                               [12,12],None,30))
+        box = (150,840,1770,1000)
+        self.assertEqual(frames[0].crop(box), frames[11].crop(box))
+        self.assertEqual(frames[12].crop(box), frames[23].crop(box))
+        self.assertNotEqual(frames[11].crop(box), frames[12].crop(box))
+
     def test_clean_opening_and_delayed_ruler(self):
         captions = ["想一想。","步道全长一百四十四米。"]
         data = dict(style="garden", title="植树问题", slides=[

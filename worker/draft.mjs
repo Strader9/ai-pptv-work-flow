@@ -79,12 +79,13 @@ async function reserveModelCall(env,user) {
   const reserved = await env.DB.prepare(`INSERT INTO lesson_model_usage (owner,day,requests) VALUES (?,?,1)
     ON CONFLICT(owner,day) DO UPDATE SET requests=requests+1
     WHERE requests<? RETURNING requests`).bind(usageOwner(user),day,limit).first();
-  if (!reserved) throw new HttpError(429,"今日文字模型调用次数已达管理员设置的上限。");
+  if (!reserved) throw new HttpError(429,"今日 AI 模型调用次数已达管理员设置的上限。");
   return day;
 }
 
 let publicModelRequests = 0;
 async function askTextModel(env,user,modelId,prompt,input,options) {
+  if (user.publicGuest && user.actorId) user={...user,id:user.actorId};
   if (!user.publicGuest) return requestTextModel(env,user,modelId,prompt,input,options);
   if (publicModelRequests>=positiveLimit(env.LESSON_PUBLIC_CONCURRENCY,2)) {
     throw new HttpError(429,"公开体验的模型正在处理其他请求，请稍后再试。");
@@ -100,12 +101,12 @@ async function requestTextModel(env,user,modelId,prompt,input,{signal,timeout = 
   let headers;
   if (modelId == null) {
     const key = env.DEEPSEEK_API_KEY?.trim();
-    if (!key) throw new HttpError(503,"请先在模型接口设置中添加出稿模型。");
+    if (!key) throw new HttpError(503,"请先在「AI 模型」中添加配置。");
     headers = {"Authorization":"Bearer " + key,"Content-Type":"application/json","Accept":"application/json"};
   } else {
-    if (typeof modelId !== "string" || !modelIdPattern.test(modelId)) throw new HttpError(400,"出稿模型无效。");
+    if (typeof modelId !== "string" || !modelIdPattern.test(modelId)) throw new HttpError(400,"AI 模型无效。");
     const model = await ownedModel(env,user,modelId);
-    if (model.options.kind !== "draft") throw new HttpError(400,"请选择出稿模型。");
+    if (model.options.kind !== "draft") throw new HttpError(400,"请选择 AI 模型。");
     endpoint = modelURL(model.options.endpoint,env.DRAFT_API_ORIGINS || "https://token.aitoolbox.xin").href;
     modelName = model.options.model;
     headers = await modelHeaders(env,user,model);

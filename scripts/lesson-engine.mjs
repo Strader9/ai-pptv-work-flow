@@ -11,6 +11,17 @@ const bundledPython = join(homedir(),".cache","codex-runtimes","codex-primary-ru
 const localPython = fileURLToPath(new URL("../.venv/Scripts/python.exe",import.meta.url));
 const python = process.env.LESSON_PYTHON || (existsSync(localPython) && localPython) || (existsSync(bundledPython) ? bundledPython : "python");
 const script = fileURLToPath(new URL("render-lesson.py",import.meta.url));
+const productionScript = fileURLToPath(new URL("production-assets.py",import.meta.url));
+
+export function lessonProduction(operation,bytes) {
+  return new Promise((resolve,reject) => {
+    const child = execFile(python,["-X","utf8",productionScript,operation],{
+      windowsHide:true,timeout:20_000,maxBuffer:16_000_000,encoding:"buffer"
+    },(error,output) => error ? reject(error) : resolve(output));
+    child.stdin.on("error",reject);
+    child.stdin.end(bytes);
+  });
+}
 
 function renderQueue(maxPending) {
   let pending = 0;
@@ -70,6 +81,7 @@ export function lessonRenderer(cacheRoot) {
     },signal);
     return result.finally(() => {
       if (!key) return;
+      if (!quality) { progress.delete(key); return; }
       const timeout = setTimeout(() => progress.delete(key),60_000);
       timeout.unref();
     });

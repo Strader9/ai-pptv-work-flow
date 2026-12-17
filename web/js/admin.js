@@ -23,7 +23,7 @@ async function request(path,method = "GET",payload = {}) {
   const data = await response.json().catch(() => null);
   if (response.status === 401 || response.status === 403 || (response.redirected && !data)) {
     sessionEnded = true;
-    document.querySelectorAll("dialog").forEach(dialog => dialog.close());
+    leaveRecord();
     $("record-content").replaceChildren();
     users = [];
     selected = null;
@@ -144,11 +144,12 @@ async function loadUser(user) {
   try {
     const data = await request("/api/admin/users/" + encodeURIComponent(user.id));
     if (version !== loadVersion || sessionEnded) return;
-    const projects = data.projects.map(item => entry(item.title + " · " + item.updated_at,() => showProject(item.id)));
+    const deleted = data.projects.filter(item=>item.deleted_at).map(item=>entry(item.title+" · "+item.deleted_at+" UTC",()=>showProject(item.id)));
+    const projects = data.projects.filter(item=>!item.deleted_at).map(item => entry(item.title + " · " + item.updated_at,() => showProject(item.id)));
     const models = data.models.map(model => entry(model.name + (model.hasKey ? " · 已保存 Key" : " · 无 Key"),() => showModel(model)));
     const audit = data.access.map(item => make("p",item.accessed_at + " UTC · " + item.admin + " · " + (data.models.find(model => model.id === item.model_id)?.name || item.model_id),"hint"));
     $("details").replaceChildren(make("h2",user.name),make("p",user.email,"muted"),accessPanel(user,data),
-      section("项目",projects,"该用户还没有保存项目。"),section("模型接口配置",models,"该用户还没有保存接口配置。"),
+      section("项目",projects,"该用户还没有保存项目。"),section("已删除的批量任务",deleted,"暂无已删除记录。"),section("模型接口配置",models,"该用户还没有保存接口配置。"),
       section("API Key 查看记录",audit,"该用户的密钥暂无查看记录。"),maintenancePanel(user));
   } catch (error) {
     if (version === loadVersion && !sessionEnded) $("details").replaceChildren(make("p",error.message,"notice"));
@@ -159,7 +160,11 @@ function openRecord(title) {
   recordVersion++;
   $("record-title").textContent = title;
   $("record-content").replaceChildren();
-  if (!$("record").open) $("record").showModal();
+  recordScroll = window.scrollY;
+  $("admin-grid").hidden = true;
+  $("record").hidden = false;
+  $("close-record").focus();
+  window.scrollTo(0,0);
   return {version:recordVersion,body:$("record-content")};
 }
 async function showProject(id) {
@@ -170,6 +175,17 @@ async function showProject(id) {
     if (version !== recordVersion) return;
     body.replaceChildren();
     $("record-title").textContent = project.title;
+    if (project.deleted_at) {
+      info(body,"删除时间",project.deleted_at+" UTC");
+      if (project.batch?.error) info(body,"删除前的错误",project.batch.error);
+      for (const version of project.versions) {
+        const video = make("video");
+        video.controls = true;
+        video.preload = "none";
+        video.src = lessonURL("/api/admin/projects/"+id+"/versions/"+version.id+"/video");
+        body.append(make("p","成片 · "+version.created_at+" UTC","hint"),video);
+      }
+    }
     const data = project.content;
     info(body,"原始稿件",data.source);
     const templateName = data.templateId === "bare" || data.template === -1 ? "不使用模板"
@@ -198,7 +214,7 @@ async function showProject(id) {
 }
 function showModel(model) {
   const {version,body} = openRecord(model.name);
-  info(body,"用途",model.kind === "draft" ? "出稿模型" : "视频模型");
+  info(body,"用途",model.kind === "draft" ? "AI 模型" : "视频模型");
   for (const [label,key] of [
     ["模型 ID / 版本","model"],["提交地址","endpoint"],["鉴权方式","auth"],["鉴权请求头","authHeader"],
     ["返回方式","mode"],["任务查询地址","status"],["任务 ID 字段","task"],["请求体映射","body"],["视频地址字段","output"]
@@ -257,15 +273,16 @@ async function refresh() {
 }
 $("filter").oninput = listUsers;
 $("refresh").onclick = refresh;
-$("close-record").onclick = () => $("record").close();
-$("record").addEventListener("close",() => {
+let recordScroll = 0;
+function leaveRecord() {
   clearTimeout(hideTimer);
   recordVersion++;
   $("record-content").replaceChildren();
-});
-window.addEventListener("pagehide",() => {
-  $("record").close();
-  $("record-content").replaceChildren();
-});
+  $("record").hidden = true;
+  $("admin-grid").hidden = sessionEnded;
+  window.scrollTo(0,recordScroll);
+}
+$("close-record").onclick = leaveRecord;
+window.addEventListener("pagehide",leaveRecord);
 window.addEventListener("pageshow",event => { if (event.persisted) location.reload(); });
 refresh();

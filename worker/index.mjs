@@ -181,7 +181,7 @@ async function mediaResponse(request,path,env) {
   if (!object) throw new HttpError(404,"视频文件不存在。");
   const headers = {
     "Content-Type":info.httpMetadata?.contentType || object.httpMetadata?.contentType || "application/octet-stream",
-    "Accept-Ranges":"bytes","Cache-Control":"private, max-age=604800",
+    "Accept-Ranges":"bytes","Cache-Control":key.startsWith("lesson/") ? "private, no-store" : "private, max-age=604800",
     "Content-Length":String(range ? range.length : size)
   };
   if (range) headers["Content-Range"] = "bytes " + range.offset + "-" + (range.offset + range.length - 1) + "/" + size;
@@ -190,13 +190,15 @@ async function mediaResponse(request,path,env) {
 let templateReady = null;
 function templateStore(db) {
   templateReady ||= (async () => {
+    await db.prepare(`CREATE TABLE IF NOT EXISTS personal_templates (id TEXT PRIMARY KEY,owner_id TEXT NOT NULL,
+      content TEXT NOT NULL,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`).bind().run();
     await db.prepare(`CREATE TABLE IF NOT EXISTS templates (id TEXT PRIMARY KEY,name TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',kind TEXT NOT NULL DEFAULT 'slide',
       bg TEXT NOT NULL DEFAULT '#fff7f4',ink TEXT NOT NULL DEFAULT '#3d2127',accent TEXT NOT NULL DEFAULT '#b61035',
       doc TEXT NOT NULL DEFAULT '',doc_name TEXT NOT NULL DEFAULT '',media TEXT NOT NULL DEFAULT '',
       sort INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL)`).bind().run();
     for (const column of ["kind TEXT NOT NULL DEFAULT 'slide'","doc TEXT NOT NULL DEFAULT ''",
-      "doc_name TEXT NOT NULL DEFAULT ''","media TEXT NOT NULL DEFAULT ''"]) {
+      "doc_name TEXT NOT NULL DEFAULT ''","media TEXT NOT NULL DEFAULT ''","production TEXT NOT NULL DEFAULT '{}'"]) {
       try { await db.prepare("ALTER TABLE templates ADD COLUMN " + column).bind().run(); } catch {}
     }
     const count = await db.prepare("SELECT count(*) AS total FROM templates").bind().first();
@@ -211,7 +213,7 @@ function templateStore(db) {
   return templateReady;
 }
 const templateColor = value => typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value.trim());
-const templateFields = "id,name,description,kind,bg,ink,accent,doc,doc_name,media";
+const templateFields = "id,name,description,kind,bg,ink,accent,doc,doc_name,media,production";
 function validateTemplate(body) {
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const description = typeof body.description === "string" ? body.description.trim() : "";
@@ -237,7 +239,18 @@ function validateTemplate(body) {
     accent:(templateColor(body.accent) ? body.accent : "#b61035").trim().toLowerCase()
   };
   if (colors.bg === colors.ink) throw new HttpError(400,"文字颜色不能与背景色相同。");
-  return {name,description,kind,doc,doc_name:docName,media,...colors};
+  return {name,description,kind,doc,doc_name:docName,media,...colors,
+    production:JSON.stringify(productionTemplate(body.production))};
+}
+const projectStores = new WeakMap();
+function projectStore(db) {
+  if (!projectStores.has(db)) projectStores.set(db,(async ()=>{
+    const migrated = async ()=>(await rows(db,"PRAGMA table_info(projects)")).some(column=>column.name==="deleted_at");
+    if (await migrated()) return;
+    try { await db.prepare("ALTER TABLE projects ADD COLUMN deleted_at TEXT").bind().run(); }
+    catch (error) { if (!await migrated()) throw error; }
+  })().catch(error=>{ projectStores.delete(db); throw error; }));
+  return projectStores.get(db);
 }
 async function api(request,path,user,env) {
   const db = env.DB;
@@ -249,11 +262,15 @@ async function api(request,path,user,env) {
       throw new HttpError(403,"请在工作台内提交请求。");
     }
   }
+  if (/^\/api\/(projects|production|render|templates)(?:\/|$)/.test(path)) user=workspaceUser(user);
+  if (path.startsWith("/api/projects") || path.startsWith("/api/production/batch") ||
+      path.startsWith("/api/admin/users/") || path.startsWith("/api/admin/projects/")) await projectStore(db);
   if (path.startsWith("/api/media/") && method === "GET") {
     if (mediaObjectKey(path).startsWith("lesson/")) throw new HttpError(404,"视频文件不存在。");
     return await mediaResponse(request,path,env);
   }
   if (path === "/api/lesson/model-usage" && method==="GET") return modelUsage(env,user);
+  if (path.startsWith("/api/production/")) return productionApi(request,path,user,env);
   if (path === "/api/lesson/video-prompt" && method === "GET") return json({videoPrompt:await globalVideoPrompt(env)});
   if (path === "/api/draft" && method === "POST") return generateDraft(request,user,env);
   if (path === "/api/lesson/voice" && method === "GET") return json(await globalVoice(env));
@@ -277,10 +294,35 @@ async function api(request,path,user,env) {
   }
   if (path === "/api/templates" && method === "GET") {
     await templateStore(db);
-    return json(await rows(db,`SELECT ${templateFields} FROM templates ORDER BY sort,created_at`));
+    const existing = await rows(db,`SELECT ${templateFields} FROM templates ORDER BY sort,created_at`);
+    const personal = await rows(db,"SELECT id,content FROM personal_templates WHERE owner_id=? ORDER BY updated_at DESC,id",user.id);
+    return json([...existing,...personal.map(row=>({id:row.id,...JSON.parse(row.content),personal:true}))]);
+  }
+  const personalMatch = path.match(/^\/api\/templates\/personal(?:\/([a-f0-9-]{36}))?$/i);
+  if (personalMatch && method==="POST") {
+    await templateStore(db);
+    const body = await readJson(request);
+    const template = validateTemplate({...body,kind:"slide",media:"",doc:body.doc || "个人画面模板"});
+    const id = personalMatch[1] || crypto.randomUUID();
+    if (user.publicGuest) template.version=crypto.randomUUID();
+    const content = JSON.stringify(template);
+    if (user.publicGuest && personalMatch[1]) {
+      const saved=await db.prepare(`UPDATE personal_templates SET content=?,updated_at=CURRENT_TIMESTAMP
+        WHERE id=? AND owner_id=? AND json_extract(content,'$.version') IS ? RETURNING id`)
+        .bind(content,id,user.id,body.version ?? null).first();
+      if (!saved) throw new HttpError(409,"共享模板已更新，请重新打开后编辑，或另存为新模板。");
+      return json({id,...template,personal:true});
+    }
+    const statement = personalMatch[1]
+      ? db.prepare("UPDATE personal_templates SET content=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND owner_id=? RETURNING id").bind(content,id,user.id)
+      : user.publicGuest ? db.prepare("INSERT INTO personal_templates (id,owner_id,content) VALUES (?,?,?) RETURNING id").bind(id,user.id,content)
+      : db.prepare(`INSERT INTO personal_templates (id,owner_id,content)
+          SELECT ?,?,? WHERE (SELECT count(*) FROM personal_templates WHERE owner_id=?)<12 RETURNING id`).bind(id,user.id,content,user.id);
+    if (!await statement.first()) throw new HttpError(personalMatch[1] ? 404 : 409,personalMatch[1] ? "个人模板不存在。" : "个人模板最多保存 12 个。");
+    return json({id,...template,personal:true});
   }
   if (path === "/api/projects" && method === "GET") {
-    return json(await rows(db,"SELECT id,title,revision,updated_at FROM projects WHERE owner_id=? ORDER BY updated_at DESC",user.id));
+    return json(await rows(db,"SELECT id,title,revision,updated_at FROM projects WHERE owner_id=? AND deleted_at IS NULL ORDER BY updated_at DESC",user.id));
   }
   const reviewMatch = path.match(/^\/api\/projects\/([a-f0-9-]{36})\/versions\/([a-f0-9-]{36})\/review$/i);
   if (reviewMatch && method==="POST") return reviewLessonVersion(request,env,user,...reviewMatch.slice(1));
@@ -290,7 +332,7 @@ async function api(request,path,user,env) {
   if (projectMatch && idPattern.test(projectMatch[1])) {
     const id = projectMatch[1];
     if (method === "GET") {
-      const row = await db.prepare("SELECT id,title,content,revision,updated_at FROM projects WHERE id=? AND owner_id=?").bind(id,user.id).first();
+      const row = await db.prepare("SELECT id,title,content,revision,updated_at FROM projects WHERE id=? AND owner_id=? AND deleted_at IS NULL").bind(id,user.id).first();
       if (!row) throw new HttpError(404,"项目不存在。");
       return json(projectResponse(row));
     }
@@ -302,7 +344,7 @@ async function api(request,path,user,env) {
       const serialized = JSON.stringify(content);
       const statement = revision === 0
         ? db.prepare("INSERT INTO projects (id,owner_id,title,content) VALUES (?,?,?,?) ON CONFLICT(id) DO NOTHING RETURNING revision").bind(id,user.id,title.trim(),serialized)
-        : db.prepare("UPDATE projects SET title=?,content=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND owner_id=? AND revision=? RETURNING revision")
+        : db.prepare("UPDATE projects SET title=?,content=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND owner_id=? AND deleted_at IS NULL AND revision=? RETURNING revision")
             .bind(title.trim(),serialized,id,user.id,revision);
       const saved = await statement.first();
       if (!saved) throw new HttpError(409,"项目已有新版本，请重新打开项目后再编辑。");
@@ -359,9 +401,9 @@ async function adminApi(request,path,user,env) {
     if (total >= maxTemplates) throw new HttpError(409,"模板数量已达上限，" + maxTemplates + " 个。");
     const last = (await db.prepare("SELECT coalesce(max(sort),-1) AS value FROM templates").bind().first())?.value ?? -1;
     const id = crypto.randomUUID();
-    await db.prepare(`INSERT INTO templates (id,name,description,kind,bg,ink,accent,doc,doc_name,media,sort,created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).bind(id,template.name,template.description,template.kind,template.bg,
-      template.ink,template.accent,template.doc,template.doc_name,template.media,last + 1,Date.now()).run();
+    await db.prepare(`INSERT INTO templates (id,name,description,kind,bg,ink,accent,doc,doc_name,media,production,sort,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(id,template.name,template.description,template.kind,template.bg,
+      template.ink,template.accent,template.doc,template.doc_name,template.media,template.production,last + 1,Date.now()).run();
     return json({id,...template});
   }
   const templateUpdate = path.match(/^\/api\/admin\/templates\/([^/]+)\/update$/);
@@ -371,8 +413,8 @@ async function adminApi(request,path,user,env) {
     await templateStore(db);
     const previous = await db.prepare("SELECT media FROM templates WHERE id=?").bind(id).first();
     const updated = await db.prepare(`UPDATE templates SET name=?,description=?,kind=?,bg=?,ink=?,accent=?,
-      doc=?,doc_name=?,media=? WHERE id=? RETURNING id`).bind(template.name,template.description,template.kind,
-      template.bg,template.ink,template.accent,template.doc,template.doc_name,template.media,id).first();
+      doc=?,doc_name=?,media=?,production=? WHERE id=? RETURNING id`).bind(template.name,template.description,template.kind,
+      template.bg,template.ink,template.accent,template.doc,template.doc_name,template.media,template.production,id).first();
     if (!updated) throw new HttpError(404,"模板不存在。");
     if (previous?.media && previous.media !== template.media) await dropMedia(env,previous.media);
     return json({id,...template});
@@ -424,6 +466,7 @@ async function adminApi(request,path,user,env) {
     if (control[2] === "delete") {
       await readJson(request);
       if (!account) throw new HttpError(409,"该用户尚未激活站点账号。");
+      if (id===publicMemberId) throw new HttpError(409,"共享账号包含全部生成记录，不能直接删除。");
       if (account.role === "admin") throw new HttpError(409,"不能删除管理员账号。");
       await db.batch([
         db.prepare("DELETE FROM key_access WHERE owner_id=? OR admin_id=? OR model_id IN (SELECT id FROM models WHERE owner_id=?)").bind(id,id,id),
@@ -465,17 +508,30 @@ async function adminApi(request,path,user,env) {
     if (!member) throw new HttpError(404,"用户不存在。");
     const account = await db.prepare("SELECT username FROM auth_accounts WHERE user_id=?").bind(id).first();
     const [projects,models,access] = await Promise.all([
-      rows(db,"SELECT id,title,revision,updated_at FROM projects WHERE owner_id=? ORDER BY updated_at DESC",id),
+      rows(db,"SELECT id,title,revision,updated_at,deleted_at FROM projects WHERE owner_id=? ORDER BY updated_at DESC",id),
       rows(db,"SELECT id,config,secret IS NOT NULL AS has_key,updated_at FROM models WHERE owner_id=? ORDER BY updated_at DESC",id),
       rows(db,`SELECT key_access.model_id,key_access.accessed_at,users.name AS admin
         FROM key_access JOIN users ON users.id=key_access.admin_id WHERE owner_id=? ORDER BY key_access.id DESC LIMIT 100`,id)
     ]);
     return json({projects,models:models.map(modelResponse),access,...await accountState(env,account?.username)});
   }
+  const adminVideo = path.match(/^\/api\/admin\/projects\/([^/]+)\/versions\/([^/]+)\/video$/);
+  if (adminVideo && request.method==="GET" && idPattern.test(adminVideo[1]) && idPattern.test(adminVideo[2])) {
+    await versionStore(db);
+    const version = await db.prepare("SELECT v.id FROM lesson_versions v JOIN projects p ON p.id=v.project_id WHERE p.id=? AND v.id=? AND p.deleted_at IS NOT NULL")
+      .bind(adminVideo[1],adminVideo[2]).first();
+    if (!version) throw new HttpError(404,"成片不存在。");
+    return mediaResponse(request,"/api/media/lesson/"+version.id+".mp4",env);
+  }
   const project = path.match(/^\/api\/admin\/projects\/([^/]+)$/);
   if (project && idPattern.test(project[1]) && request.method === "GET") {
-    const row = await db.prepare("SELECT id,title,content,revision,updated_at FROM projects WHERE id=?").bind(project[1]).first();
+    const row = await db.prepare("SELECT id,title,content,revision,updated_at,deleted_at FROM projects WHERE id=?").bind(project[1]).first();
     if (!row) throw new HttpError(404,"项目不存在。");
+    if (row.deleted_at) {
+      await versionStore(db);
+      row.versions = await rows(db,"SELECT id,created_at FROM lesson_versions WHERE project_id=? ORDER BY created_at DESC,rowid DESC",row.id);
+      row.batch = await db.prepare("SELECT status,error FROM lesson_batch_items WHERE project_id=?").bind(row.id).first();
+    }
     return json(projectResponse(row));
   }
   const model = path.match(/^\/api\/admin\/models\/([^/]+)\/key$/);
@@ -506,7 +562,7 @@ function logoutForm(area,label = "退出登录",classes = "header-exit") {
   return `<form action="/logout?area=${area}" method="post" target="_top"><button class="${classes}" type="submit">${label}</button></form>`;
 }
 function accountForm(action,area,label,publicPassword = "") {
-  const publicFields = publicPassword ? `<p class="hint">账号 <strong>${publicUsername}</strong> · 密码 <strong>${escapeHtml(publicPassword)}</strong></p>` : "";
+  const publicFields = publicPassword ? `<p class="hint">账号 <strong>${publicUsername}</strong> · 密码 <strong>${escapeHtml(publicPassword)}</strong></p><p class="hint">使用 user 登录后，所有使用该账号的人都能查看、修改和删除生成记录。</p>` : "";
   const usernameValue = publicPassword ? ` value="${publicUsername}"` : "";
   const passwordValue = publicPassword ? ` value="${escapeHtml(publicPassword)}"` : "";
   const fields = action === "login"

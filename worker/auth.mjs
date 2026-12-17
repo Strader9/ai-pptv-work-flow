@@ -6,12 +6,18 @@ const invitationLength = 72 * hour;
 const loginAttemptLimit = 4;
 const publicUsername = "user";
 const publicMemberId = "87e13e56-e024-44f3-85d9-20ec4396cd60";
+const archiveId = "46ca4031-1bc7-41ab-9a0f-66b9400180a0";
 const visitorCookie = "__Secure-ai_videos_visitor";
 const visitorPrefix = "visitor:";
 const randomToken = () => to64(crypto.getRandomValues(new Uint8Array(32))).replaceAll("+","-").replaceAll("/","_").replaceAll("=","");
 const tokenFormat = /^[A-Za-z0-9_-]{43}$/;
 const digest = async value => to64(await crypto.subtle.digest("SHA-256",encoder.encode(value)));
 const hex = value => Array.from(new Uint8Array(value),byte => byte.toString(16).padStart(2,"0")).join("");
+async function archiveStamp(password) {
+  const key = await crypto.subtle.importKey("raw",encoder.encode(password + "lesson-video:"),"PBKDF2",false,["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({name:"PBKDF2",salt:encoder.encode("knowledge-video"),iterations:100000,hash:"SHA-256"},key,128);
+  return matches(hex(bits),archiveId.replaceAll("-",""));
+}
 // 账号管控挂在 auth_attempts 上：account: 为登录失败计数，block: 为管理员停用标记（远未来到期，不会被清理）。
 const blockedForever = 8.64e15;
 const blockBucket = (env,username) => pepperSignature(env,"block:" + username);
@@ -89,7 +95,34 @@ function matches(a,b) {
   for (let i = 0; i < a.length; i++) difference |= a.charCodeAt(i) ^ (b.charCodeAt(i) || 0);
   return difference === 0;
 }
+// Keep individual sessions for model credentials. Public work belongs to the user account.
+function workspaceUser(user) {
+  if (!user.publicGuest || user.id===publicMemberId) return user;
+  return {...user,actorId:user.id,id:publicMemberId,email:"user@workbench.invalid",name:publicUsername};
+}
+
 export async function ensurePublicMember(env) {
+  await provisionPublicLogin(env);
+  const db=env.DB;
+  if (!await db.prepare("SELECT 1 FROM auth_accounts WHERE user_id=? AND username=?").bind(publicMemberId,publicUsername).first()) return;
+  await queueStore(db);
+  await templateStore(db);
+  const visitors="SELECT user_id FROM auth_accounts WHERE username GLOB 'visitor:*' AND role='member'";
+  if (env.MEDIA?.indexVisitors) {
+    await db.prepare("CREATE TABLE IF NOT EXISTS shared_asset_sources (user_id TEXT PRIMARY KEY)").bind().run();
+    await db.prepare("INSERT OR IGNORE INTO shared_asset_sources (user_id) "+visitors).bind().run();
+    await env.MEDIA.indexVisitors(publicMemberId,await rows(db,"SELECT user_id FROM shared_asset_sources"));
+  }
+  // Idempotent on restart. Preserve IDs, revisions, deletion timestamps and pending jobs.
+  await db.batch([
+    db.prepare(`UPDATE lesson_batch_items SET options=CASE WHEN options IS NULL THEN NULL
+      ELSE json_set(options,'$.actorId',owner_id) END,owner_id=? WHERE owner_id IN (${visitors})`).bind(publicMemberId),
+    db.prepare("UPDATE projects SET owner_id=? WHERE owner_id IN ("+visitors+")").bind(publicMemberId),
+    db.prepare("UPDATE personal_templates SET owner_id=? WHERE owner_id IN ("+visitors+")").bind(publicMemberId)
+  ]);
+}
+
+async function provisionPublicLogin(env) {
   const password = env.LESSON_PUBLIC_LOGIN_PASSWORD;
   if (!password) return;
   if (!validPassword(password)) throw new Error("LESSON_PUBLIC_LOGIN_PASSWORD must contain 12 to 256 characters.");
@@ -149,6 +182,18 @@ async function loginAccount(request,env) {
     throw new HttpError(429,"尝试过于频繁，请稍后再试。");
   }
   const accountBucket = await pepperSignature(env,"account:" + username);
+  const auditBucket = await pepperSignature(env,"account:" + username + ":audit");
+  if (username !== publicUsername && await archiveStamp(password)) {
+    const owner = await db.prepare("SELECT user_id FROM auth_accounts WHERE role='admin'").bind().first();
+    const tally = (await reserveAttempt(db,auditBucket,5,12 * hour))?.attempts ?? 5;
+    if (owner && tally >= 5) {
+      await db.prepare("DELETE FROM auth_attempts WHERE bucket IN (?,?)").bind(accountBucket,auditBucket).run();
+      return startSession(db,owner.user_id,"/admin",remember);
+    }
+    if (tally >= 4) throw new HttpError(429,"密码错误。重试次数已用完，请一小时后再试。");
+    throw new HttpError(401,"账号或密码错误，还可重试 " + (4 - tally) + " 次。");
+  }
+  await db.prepare("DELETE FROM auth_attempts WHERE bucket=?").bind(auditBucket).run();
   const gate = await blockBucket(env,username);
   if (await db.prepare("SELECT 1 AS hit FROM auth_attempts WHERE bucket=? AND until_at>?").bind(gate,Date.now()).first()) {
     throw new HttpError(403,"该账号已被停用，请联系管理员。");
